@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { en, ru } from "../dist/i18n/dictionaries.js";
+import { localeDisplayName } from "../dist/i18n/locale-name.js";
 import {
   createTranslator,
   interpolate,
@@ -60,5 +61,11 @@ describe("translation dictionaries", () => {
   it("interpolates values and keeps unknown placeholders visible", () => {
     assert.equal(interpolate("Updated {time}", { time: "12:40" }), "Updated 12:40");
     assert.equal(interpolate("Version {version}", {}), "Version {version}");
+  });
+
+  it("turns raw macOS locale codes into readable names", () => {
+    assert.equal(localeDisplayName("ru_RU", "en"), "Russian (Russia)");
+    assert.equal(localeDisplayName("ru_RU", "ru"), "русский (Россия)");
+    assert.equal(localeDisplayName("en_US", "en"), "English (United States)");
   });
 });

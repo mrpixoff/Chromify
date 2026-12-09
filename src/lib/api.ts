@@ -52,8 +52,3 @@ export async function launchTestProfile(): Promise<string> {
   if (!isTauri()) throw new Error("Test profiles are available in the desktop app.");
   return invoke<string>("launch_test_profile");
 }
-
-export async function quitChromify(): Promise<void> {
-  if (!isTauri()) return;
-  await invoke("quit_app");
-}

@@ -64,11 +64,6 @@ pub async fn launch_test_profile() -> Result<String, String> {
     .map_err(|error| format!("test profile task failed: {error}"))?
 }
 
-#[tauri::command]
-pub fn quit_app(app: tauri::AppHandle) {
-    app.exit(0);
-}
-
 fn restart_chrome_blocking() -> Result<ChromeStatus, String> {
     if chrome_is_running() {
         // A graceful SIGTERM lets Chrome finish writing its profile.

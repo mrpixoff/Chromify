@@ -8,7 +8,6 @@ pub fn run() {
             chrome::chrome_status,
             chrome::restart_chrome,
             chrome::launch_test_profile,
-            chrome::quit_app,
             locale::system_locale,
         ])
         .setup(|app| {
