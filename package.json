@@ -1,0 +1,15 @@
+{
+  "name": "chromify",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json && mkdir -p dist && cp index.html dist/index.html && cp src/styles.css dist/styles.css && cp -R public dist/public",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "typescript": "5.9.3"
+  }
+}
