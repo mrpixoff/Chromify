@@ -1,9 +1,17 @@
 import {
+  applyIcon,
   getChromeStatus,
+  getDockIcons,
+  getIconStatus,
   getSystemLocale,
   launchTestProfile,
+  previewIcon,
+  previewPresetIcon,
   restartChrome,
+  restoreIcon,
   type ChromeStatus,
+  type IconPreview,
+  type IconStatus,
 } from "./lib/api.js";
 import {
   interpolate,
@@ -13,14 +21,15 @@ import {
   type Language,
   type TranslationKey,
 } from "./i18n/index.js";
-import { localeDisplayName } from "./i18n/locale-name.js";
 
 type BusyAction = "restart" | "test" | null;
+type IconBusyAction = "preview" | "apply" | "restore" | null;
 type ToastTone = "info" | "success" | "error";
 
 const LANGUAGE_KEY = "chromify.language";
 const POLL_INTERVAL_MS = 5_000;
-const APP_VERSION = "0.1.0";
+const MAX_ICON_BYTES = 30 * 1024 * 1024;
+const ICON_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "icns"]);
 
 const appRoot = document.querySelector<HTMLDivElement>("#app");
 if (!appRoot) throw new Error("Missing #app root");
@@ -30,6 +39,9 @@ let systemLocale = "—";
 let chrome: ChromeStatus | null = null;
 let lastChecked: Date | null = null;
 let busy: BusyAction = null;
+let iconStatus: IconStatus | null = null;
+let pendingPreview: IconPreview | null = null;
+let iconBusy: IconBusyAction = null;
 let statusTimer: number | undefined;
 let toastTimer: number | undefined;
 
@@ -86,6 +98,9 @@ function template(): string {
       </div>
 
       <div class="titlebar__controls">
+        <button class="button button--primary titlebar__action" id="restart-chrome" type="button">
+          <span class="button__label" id="restart-label" data-i18n="chrome.restartAction"></span>
+        </button>
         <div class="lang-switch" role="group" data-i18n-aria="titlebar.language">
           <button class="lang-switch__button" type="button" data-lang="en" aria-pressed="false">EN</button>
           <button class="lang-switch__button" type="button" data-lang="ru" aria-pressed="false">RU</button>
@@ -94,65 +109,95 @@ function template(): string {
     </header>
 
     <main class="settings">
-      <div class="settings-grid">
-        <section class="glass group group--chrome">
-          <div class="group-header">
-            <h2 data-i18n="chrome.title"></h2>
-            <button class="icon-button" id="refresh-status" type="button" data-i18n-aria="chrome.refresh" title="">
-              ${icon("refresh", 15)}
+      <section class="glass group group--chrome">
+        <div class="group-header">
+          <h2 data-i18n="chrome.title"></h2>
+          <button class="icon-button" id="refresh-status" type="button" data-i18n-aria="chrome.refresh" title="">
+            ${icon("refresh", 15)}
+          </button>
+        </div>
+
+        <div class="group-meta" aria-live="polite">
+          <span id="chrome-version" data-i18n="common.notAvailable"></span>
+          <span class="separator" aria-hidden="true">·</span>
+          <span id="last-checked" data-i18n="titlebar.checking"></span>
+        </div>
+
+        <div class="group-body">
+          <div class="setting-row">
+            <div class="setting-row__text">
+              <span class="setting-title" data-i18n="chrome.testProfile"></span>
+              <span class="setting-meta" data-i18n="chrome.testProfileMeta"></span>
+            </div>
+            <button class="button" id="test-profile" type="button">
+              <span class="button__label" id="test-label" data-i18n="chrome.testProfileAction"></span>
             </button>
           </div>
+        </div>
+      </section>
 
-          <div class="group-meta" aria-live="polite">
-            <span id="chrome-version" data-i18n="common.notAvailable"></span>
-            <span class="separator" aria-hidden="true">·</span>
-            <span id="last-checked" data-i18n="titlebar.checking"></span>
+      <section class="glass group group--icon">
+        <div class="group-header">
+          <h2 data-i18n="icon.title"></h2>
+        </div>
+
+        <div class="dock-preview" role="img" data-i18n-aria="icon.dockPreview">
+          <div class="dock-slot">
+            <img id="dock-finder" alt="Finder" draggable="false" />
+            <span>Finder</span>
           </div>
-
-          <div class="group-body">
-            <div class="setting-row">
-              <div class="setting-row__text">
-                <span class="setting-title" id="restart-title" data-i18n="chrome.restart"></span>
-                <span class="setting-meta" data-i18n="chrome.restartMeta"></span>
-              </div>
-              <button class="button button--primary" id="restart-chrome" type="button">
-                <span class="button__label" id="restart-label" data-i18n="chrome.restartAction"></span>
-              </button>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-row__text">
-                <span class="setting-title" data-i18n="chrome.testProfile"></span>
-                <span class="setting-meta" data-i18n="chrome.testProfileMeta"></span>
-              </div>
-              <button class="button" id="test-profile" type="button">
-                <span class="button__label" id="test-label" data-i18n="chrome.testProfileAction"></span>
-              </button>
-            </div>
+          <div class="dock-slot">
+            <img id="dock-safari" alt="Safari" draggable="false" />
+            <span>Safari</span>
           </div>
-        </section>
-
-        <aside class="glass group group--general">
-          <div class="group-header">
-            <h2 data-i18n="settings.general"></h2>
+          <div class="dock-slot dock-slot--chrome">
+            <img id="dock-chrome" alt="Chrome" draggable="false" />
+            <span>Chrome</span>
           </div>
+        </div>
 
-          <div class="group-body">
-            <div class="setting-row">
-              <span class="setting-title" data-i18n="settings.version"></span>
-              <span class="setting-value">${APP_VERSION}</span>
-            </div>
-            <div class="setting-row">
-              <span class="setting-title" data-i18n="language.systemLocale"></span>
-              <span class="setting-value" id="locale-value">—</span>
-            </div>
-            <div class="setting-row">
-              <span class="setting-title" data-i18n="settings.backgroundProcess"></span>
-              <span class="setting-value" data-i18n="settings.none"></span>
-            </div>
+        <div
+          class="icon-drop"
+          id="icon-drop"
+          role="button"
+          tabindex="0"
+          data-i18n-aria="icon.choose"
+        >
+          <img class="icon-drop__image" id="icon-preview" alt="" draggable="false" hidden />
+          <div class="icon-drop__empty" id="icon-drop-empty">
+            <span class="icon-drop__title" data-i18n="icon.dropTitle"></span>
+            <span class="icon-drop__hint" data-i18n="icon.dropHint"></span>
           </div>
-        </aside>
-      </div>
+        </div>
+
+        <div class="icon-toolbar">
+          <button class="button" id="choose-icon" type="button">
+            <span data-i18n="icon.choose"></span>
+          </button>
+          <button class="button" id="preset-icon" type="button">
+            <span data-i18n="icon.preset"></span>
+          </button>
+        </div>
+
+        <div class="icon-footer">
+          <span class="icon-meta" id="icon-meta"></span>
+          <div class="icon-footer__actions">
+            <button class="button" id="restore-icon" type="button" disabled>
+              <span id="restore-label" data-i18n="icon.restore"></span>
+            </button>
+            <button class="button button--primary" id="apply-icon" type="button" disabled>
+              <span class="button__label" id="apply-label" data-i18n="icon.apply"></span>
+            </button>
+          </div>
+        </div>
+
+        <input
+          id="icon-input"
+          type="file"
+          accept=".png,.jpg,.jpeg,.webp,.icns,image/png,image/jpeg,image/webp"
+          hidden
+        />
+      </section>
     </main>
 
     <div class="toast" id="toast" role="status" aria-live="polite">
@@ -184,12 +229,12 @@ function applyLanguage(): void {
   if (refresh) refresh.title = t("chrome.refresh");
 
   renderStatus();
+  renderIconState();
 }
 
 function renderStatus(): void {
   const header = document.querySelector<HTMLElement>("#header-status");
   const headerText = document.querySelector<HTMLElement>("#header-status-text");
-  const restartTitle = document.querySelector<HTMLElement>("#restart-title");
   const version = document.querySelector<HTMLElement>("#chrome-version");
   const checked = document.querySelector<HTMLElement>("#last-checked");
 
@@ -207,10 +252,6 @@ function renderStatus(): void {
           ? "titlebar.chromeRunning"
           : "titlebar.chromeClosed",
     );
-  }
-
-  if (restartTitle) {
-    restartTitle.textContent = t(running || checking ? "chrome.restart" : "chrome.open");
   }
 
   if (version) {
@@ -244,6 +285,9 @@ function renderStatus(): void {
   if (restartButton) {
     restartButton.disabled = busy !== null;
     restartButton.classList.toggle("is-busy", busy === "restart");
+    const restartText = t(running || checking ? "chrome.restart" : "chrome.open");
+    restartButton.title = restartText;
+    restartButton.setAttribute("aria-label", restartText);
   }
   if (testButton) {
     testButton.disabled = busy !== null;
@@ -263,11 +307,73 @@ function renderStatus(): void {
   }
 }
 
-function updateLocale(): void {
-  const value = document.querySelector<HTMLElement>("#locale-value");
-  if (!value) return;
-  value.textContent = localeDisplayName(systemLocale, language);
-  value.title = systemLocale;
+function renderIconState(): void {
+  const preview = document.querySelector<HTMLImageElement>("#icon-preview");
+  const empty = document.querySelector<HTMLElement>("#icon-drop-empty");
+  const dockChrome = document.querySelector<HTMLImageElement>("#dock-chrome");
+  const applyButton = document.querySelector<HTMLButtonElement>("#apply-icon");
+  const restoreButton = document.querySelector<HTMLButtonElement>("#restore-icon");
+  const chooseButton = document.querySelector<HTMLButtonElement>("#choose-icon");
+  const presetButton = document.querySelector<HTMLButtonElement>("#preset-icon");
+  const meta = document.querySelector<HTMLElement>("#icon-meta");
+  const applyLabel = document.querySelector<HTMLElement>("#apply-label");
+  const restoreLabel = document.querySelector<HTMLElement>("#restore-label");
+
+  const current = pendingPreview?.dataUrl ?? iconStatus?.currentIcon ?? null;
+  const selected = pendingPreview?.dataUrl ?? (iconStatus?.customActive ? iconStatus?.currentIcon ?? null : null);
+
+  if (preview) {
+    if (selected) {
+      preview.src = selected;
+      preview.hidden = false;
+    } else {
+      preview.removeAttribute("src");
+      preview.hidden = true;
+    }
+  }
+  if (empty) empty.hidden = selected !== null;
+
+  if (dockChrome) {
+    if (current) {
+      dockChrome.src = current;
+      dockChrome.hidden = false;
+    } else {
+      dockChrome.removeAttribute("src");
+      dockChrome.hidden = true;
+    }
+  }
+
+  if (applyButton) {
+    applyButton.disabled =
+      iconBusy !== null || pendingPreview === null || !(iconStatus?.chromeFound ?? true);
+  }
+  if (restoreButton) {
+    restoreButton.disabled = iconBusy !== null || !(iconStatus?.canRestore ?? false);
+  }
+  if (chooseButton) chooseButton.disabled = iconBusy === "apply" || iconBusy === "restore";
+  if (presetButton) presetButton.disabled = iconBusy === "apply" || iconBusy === "restore";
+
+  if (applyLabel) {
+    applyLabel.textContent = iconBusy === "apply" ? t("icon.applying") : t("icon.apply");
+  }
+  if (restoreLabel) {
+    restoreLabel.textContent = iconBusy === "restore" ? t("icon.restoring") : t("icon.restore");
+  }
+
+  if (!meta) return;
+  if (iconBusy === "preview") {
+    meta.textContent = t("icon.ready");
+  } else if (!iconStatus) {
+    meta.textContent = t("icon.ready");
+  } else if (!iconStatus.chromeFound) {
+    meta.textContent = t("icon.noChrome");
+  } else if (pendingPreview) {
+    meta.textContent = interpolate(t("icon.selected"), { name: pendingPreview.fileName });
+  } else if (iconStatus.customActive) {
+    meta.textContent = t("icon.customActive");
+  } else {
+    meta.textContent = t("icon.nativeActive");
+  }
 }
 
 function showToast(message: string, tone: ToastTone = "info"): void {
@@ -299,6 +405,111 @@ async function refreshChrome(manual = false): Promise<void> {
   } finally {
     button?.classList.remove("is-spinning");
   }
+}
+
+async function loadIconState(): Promise<void> {
+  try {
+    const [status, dock] = await Promise.all([getIconStatus(), getDockIcons()]);
+    iconStatus = status;
+
+    const finder = document.querySelector<HTMLImageElement>("#dock-finder");
+    const safari = document.querySelector<HTMLImageElement>("#dock-safari");
+    if (finder && dock.finder) finder.src = dock.finder;
+    if (safari && dock.safari) safari.src = dock.safari;
+
+    renderIconState();
+  } catch (error) {
+    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
+    renderIconState();
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunk = 0x8000;
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
+  }
+  return btoa(binary);
+}
+
+function iconExtension(name: string): string {
+  return name.split(".").pop()?.toLowerCase() ?? "";
+}
+
+async function previewFile(file: File): Promise<void> {
+  if (iconBusy) return;
+  const extension = iconExtension(file.name);
+  if (!ICON_EXTENSIONS.has(extension)) {
+    showToast(t("icon.error").replace("{error}", "PNG, JPG, WebP or ICNS"), "error");
+    return;
+  }
+  if (file.size > MAX_ICON_BYTES) {
+    showToast(t("icon.error").replace("{error}", "30 MB"), "error");
+    return;
+  }
+
+  iconBusy = "preview";
+  renderIconState();
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    pendingPreview = await previewIcon(file.name, bytesToBase64(bytes));
+  } catch (error) {
+    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    iconBusy = null;
+    renderIconState();
+  }
+}
+
+async function handlePreset(): Promise<void> {
+  if (iconBusy) return;
+  iconBusy = "preview";
+  renderIconState();
+  try {
+    pendingPreview = await previewPresetIcon();
+  } catch (error) {
+    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    iconBusy = null;
+    renderIconState();
+  }
+}
+
+async function handleApplyIcon(): Promise<void> {
+  if (iconBusy || !pendingPreview) return;
+  iconBusy = "apply";
+  renderIconState();
+  try {
+    iconStatus = await applyIcon();
+    pendingPreview = null;
+    showToast(t("icon.applied"), "success");
+  } catch (error) {
+    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    iconBusy = null;
+    renderIconState();
+  }
+}
+
+async function handleRestoreIcon(): Promise<void> {
+  if (iconBusy) return;
+  iconBusy = "restore";
+  renderIconState();
+  try {
+    iconStatus = await restoreIcon();
+    pendingPreview = null;
+    showToast(t("icon.restored"), "success");
+  } catch (error) {
+    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    iconBusy = null;
+    renderIconState();
+  }
+}
+
+function openIconPicker(): void {
+  document.querySelector<HTMLInputElement>("#icon-input")?.click();
 }
 
 async function handleRestart(): Promise<void> {
@@ -339,7 +550,6 @@ function switchLanguage(next: Language, announce = true): void {
   language = next;
   storeLanguage(next);
   applyLanguage();
-  updateLocale();
   if (announce) showToast(t("toast.languageChanged"), "success");
 }
 
@@ -361,6 +571,58 @@ function bindEvents(): void {
     void handleTestProfile();
   });
 
+  document.querySelector<HTMLButtonElement>("#choose-icon")?.addEventListener("click", openIconPicker);
+  document.querySelector<HTMLButtonElement>("#preset-icon")?.addEventListener("click", () => {
+    void handlePreset();
+  });
+  document.querySelector<HTMLButtonElement>("#apply-icon")?.addEventListener("click", () => {
+    void handleApplyIcon();
+  });
+  document.querySelector<HTMLButtonElement>("#restore-icon")?.addEventListener("click", () => {
+    void handleRestoreIcon();
+  });
+
+  const drop = document.querySelector<HTMLElement>("#icon-drop");
+  drop?.addEventListener("click", openIconPicker);
+  drop?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      openIconPicker();
+    }
+  });
+
+  const input = document.querySelector<HTMLInputElement>("#icon-input");
+  input?.addEventListener("change", () => {
+    const file = input.files?.[0];
+    if (file) void previewFile(file);
+    input.value = "";
+  });
+
+  if (drop) {
+    const stop = (event: DragEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    drop.addEventListener("dragenter", (event) => {
+      stop(event);
+      drop.classList.add("is-dragging");
+    });
+    drop.addEventListener("dragover", (event) => {
+      stop(event);
+      drop.classList.add("is-dragging");
+    });
+    drop.addEventListener("dragleave", (event) => {
+      stop(event);
+      drop.classList.remove("is-dragging");
+    });
+    drop.addEventListener("drop", (event) => {
+      stop(event);
+      drop.classList.remove("is-dragging");
+      const file = event.dataTransfer?.files?.[0];
+      if (file) void previewFile(file);
+    });
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void refreshChrome();
   });
@@ -374,10 +636,9 @@ async function boot(): Promise<void> {
   appRoot!.innerHTML = template();
   bindEvents();
   applyLanguage();
-  updateLocale();
   document.documentElement.classList.add("is-ready");
 
-  await refreshChrome();
+  await Promise.all([refreshChrome(), loadIconState()]);
   statusTimer = window.setInterval(() => {
     if (document.visibilityState === "visible") void refreshChrome();
   }, POLL_INTERVAL_MS);

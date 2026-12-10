@@ -1,4 +1,5 @@
 mod chrome;
+mod icon;
 mod locale;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -8,6 +9,12 @@ pub fn run() {
             chrome::chrome_status,
             chrome::restart_chrome,
             chrome::launch_test_profile,
+            icon::preview_icon,
+            icon::preview_preset_icon,
+            icon::icon_status,
+            icon::dock_icons,
+            icon::apply_icon,
+            icon::restore_icon,
             locale::system_locale,
         ])
         .setup(|app| {

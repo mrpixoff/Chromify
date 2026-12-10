@@ -3,6 +3,24 @@ export interface ChromeStatus {
   version: string | null;
 }
 
+export interface IconPreview {
+  dataUrl: string;
+  fileName: string;
+}
+
+export interface IconStatus {
+  chromeFound: boolean;
+  customActive: boolean;
+  canRestore: boolean;
+  currentIcon: string | null;
+  nativeIcon: string | null;
+}
+
+export interface DockIcons {
+  finder: string;
+  safari: string;
+}
+
 interface TauriInternals {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 }
@@ -51,4 +69,42 @@ export async function restartChrome(): Promise<ChromeStatus> {
 export async function launchTestProfile(): Promise<string> {
   if (!isTauri()) throw new Error("Test profiles are available in the desktop app.");
   return invoke<string>("launch_test_profile");
+}
+
+export async function getIconStatus(): Promise<IconStatus> {
+  if (!isTauri()) {
+    return {
+      chromeFound: false,
+      customActive: false,
+      canRestore: false,
+      currentIcon: null,
+      nativeIcon: null,
+    };
+  }
+  return invoke<IconStatus>("icon_status");
+}
+
+export async function getDockIcons(): Promise<DockIcons> {
+  if (!isTauri()) return { finder: "", safari: "" };
+  return invoke<DockIcons>("dock_icons");
+}
+
+export async function previewIcon(fileName: string, dataBase64: string): Promise<IconPreview> {
+  if (!isTauri()) throw new Error("Icons are available in the desktop app.");
+  return invoke<IconPreview>("preview_icon", { fileName, dataBase64 });
+}
+
+export async function previewPresetIcon(): Promise<IconPreview> {
+  if (!isTauri()) throw new Error("Icons are available in the desktop app.");
+  return invoke<IconPreview>("preview_preset_icon");
+}
+
+export async function applyIcon(): Promise<IconStatus> {
+  if (!isTauri()) throw new Error("Icons are available in the desktop app.");
+  return invoke<IconStatus>("apply_icon");
+}
+
+export async function restoreIcon(): Promise<IconStatus> {
+  if (!isTauri()) throw new Error("Icons are available in the desktop app.");
+  return invoke<IconStatus>("restore_icon");
 }
