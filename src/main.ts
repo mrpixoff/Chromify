@@ -1,17 +1,24 @@
 import {
   applyIcon,
+  cleanCache,
+  getCacheStatus,
   getChromeStatus,
   getDockIcons,
   getIconStatus,
+  getPolicies,
   getSystemLocale,
   launchTestProfile,
   previewIcon,
   previewPresetIcon,
+  resetAll,
   restartChrome,
   restoreIcon,
+  setPolicy,
+  type CacheStatus,
   type ChromeStatus,
   type IconPreview,
   type IconStatus,
+  type PolicyStatus,
 } from "./lib/api.js";
 import {
   interpolate,
@@ -25,6 +32,31 @@ import {
 type BusyAction = "restart" | "test" | null;
 type IconBusyAction = "preview" | "apply" | "restore" | null;
 type ToastTone = "info" | "success" | "error";
+
+interface TweakMeta {
+  id: string;
+  title: TranslationKey;
+  meta: TranslationKey;
+}
+
+const INTERFACE_TWEAKS: TweakMeta[] = [
+  { id: "lens", title: "tweaks.lens", meta: "tweaks.lensMeta" },
+  { id: "sideSearch", title: "tweaks.sideSearch", meta: "tweaks.sideSearchMeta" },
+  { id: "ntpCards", title: "tweaks.ntpCards", meta: "tweaks.ntpCardsMeta" },
+  { id: "passwordPrompts", title: "tweaks.passwordPrompts", meta: "tweaks.passwordPromptsMeta" },
+];
+
+const PRIVACY_TWEAKS: TweakMeta[] = [
+  { id: "backgroundMode", title: "tweaks.backgroundMode", meta: "tweaks.backgroundModeMeta" },
+  { id: "metrics", title: "tweaks.metrics", meta: "tweaks.metricsMeta" },
+  { id: "browserSignin", title: "tweaks.browserSignin", meta: "tweaks.browserSigninMeta" },
+  { id: "keystone", title: "tweaks.keystone", meta: "tweaks.keystoneMeta" },
+];
+
+const CACHE_ROWS: { id: string; title: TranslationKey; meta: TranslationKey }[] = [
+  { id: "cache", title: "cache.cache", meta: "cache.cacheMeta" },
+  { id: "serviceWorker", title: "cache.serviceWorker", meta: "cache.serviceWorkerMeta" },
+];
 
 const LANGUAGE_KEY = "chromify.language";
 const POLL_INTERVAL_MS = 5_000;
@@ -42,6 +74,12 @@ let busy: BusyAction = null;
 let iconStatus: IconStatus | null = null;
 let pendingPreview: IconPreview | null = null;
 let iconBusy: IconBusyAction = null;
+let policies: PolicyStatus | null = null;
+let cacheStatus: CacheStatus | null = null;
+let policyBusy: string | null = null;
+let cacheBusy = false;
+let resetBusy = false;
+let selectedCache = new Set<string>(["cache", "serviceWorker"]);
 let statusTimer: number | undefined;
 let toastTimer: number | undefined;
 
@@ -82,6 +120,38 @@ function timeLabel(date: Date): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function tweakRow(item: TweakMeta): string {
+  return `
+          <div class="setting-row">
+            <div class="setting-row__text">
+              <span class="setting-title" data-i18n="${item.title}"></span>
+              <span class="setting-meta" data-i18n="${item.meta}"></span>
+            </div>
+            <button
+              class="switch"
+              type="button"
+              role="switch"
+              aria-checked="false"
+              data-tweak="${item.id}"
+              data-i18n-aria="${item.title}"
+            >
+              <span class="switch__knob" aria-hidden="true"></span>
+            </button>
+          </div>`;
+}
+
+function tweakRows(items: TweakMeta[]): string {
+  return items.map(tweakRow).join("");
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (mb < 1024) return `${mb.toFixed(mb < 10 ? 1 : 0)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
 }
 
 function template(): string {
@@ -198,6 +268,77 @@ function template(): string {
           hidden
         />
       </section>
+
+      <section class="glass group">
+        <div class="group-header">
+          <h2 data-i18n="tweaks.interfaceTitle"></h2>
+        </div>
+        <div class="group-body">
+          ${tweakRows(INTERFACE_TWEAKS)}
+        </div>
+      </section>
+
+      <section class="glass group">
+        <div class="group-header">
+          <h2 data-i18n="tweaks.privacyTitle"></h2>
+        </div>
+        <div class="group-body">
+          ${tweakRows(PRIVACY_TWEAKS)}
+        </div>
+        <div class="group-footer">
+          <span class="group-note" data-i18n="tweaks.restartHint"></span>
+        </div>
+      </section>
+
+      <section class="glass group">
+        <div class="group-header">
+          <h2 data-i18n="cache.title"></h2>
+          <button class="icon-button" id="refresh-cache" type="button" aria-label="Refresh cache">
+            ${icon("refresh", 15)}
+          </button>
+        </div>
+        <div class="group-meta">
+          <span id="cache-profiles"></span>
+        </div>
+        <div class="group-body">
+          ${CACHE_ROWS.map(
+            (row) => `
+          <div class="setting-row cache-row">
+            <label class="cache-select">
+              <input class="cache-check" type="checkbox" data-cache-id="${row.id}" checked />
+              <span class="setting-row__text">
+                <span class="setting-title" data-i18n="${row.title}"></span>
+                <span class="setting-meta" data-i18n="${row.meta}"></span>
+              </span>
+            </label>
+            <span class="cache-size" id="cache-size-${row.id}">—</span>
+          </div>`,
+          ).join("")}
+        </div>
+        <div class="group-footer group-footer--split">
+          <span class="group-note" id="cache-hint" data-i18n="cache.hint"></span>
+          <button class="button button--primary" id="clean-cache" type="button">
+            <span id="clean-label" data-i18n="cache.clean"></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="glass group">
+        <div class="group-header">
+          <h2 data-i18n="reset.title"></h2>
+        </div>
+        <div class="group-body">
+          <div class="setting-row">
+            <div class="setting-row__text">
+              <span class="setting-title" data-i18n="reset.row"></span>
+              <span class="setting-meta" data-i18n="reset.meta"></span>
+            </div>
+            <button class="button button--danger" id="reset-all" type="button">
+              <span id="reset-label" data-i18n="reset.action"></span>
+            </button>
+          </div>
+        </div>
+      </section>
     </main>
 
     <div class="toast" id="toast" role="status" aria-live="polite">
@@ -230,6 +371,8 @@ function applyLanguage(): void {
 
   renderStatus();
   renderIconState();
+  renderTweaks();
+  renderCache();
 }
 
 function renderStatus(): void {
@@ -376,6 +519,62 @@ function renderIconState(): void {
   }
 }
 
+function renderTweaks(): void {
+  const enabled = new Map((policies?.tweaks ?? []).map((tweak) => [tweak.id, tweak.enabled]));
+  for (const toggle of document.querySelectorAll<HTMLButtonElement>("[data-tweak]")) {
+    const id = toggle.dataset.tweak ?? "";
+    const on = enabled.get(id) ?? false;
+    toggle.classList.toggle("is-on", on);
+    toggle.setAttribute("aria-checked", String(on));
+    toggle.disabled = policyBusy !== null;
+    toggle.classList.toggle("is-busy", policyBusy === id);
+  }
+}
+
+function renderCache(): void {
+  const sizes = new Map((cacheStatus?.categories ?? []).map((item) => [item.id, item.bytes]));
+
+  const profiles = document.querySelector<HTMLElement>("#cache-profiles");
+  if (profiles) {
+    profiles.textContent = cacheStatus
+      ? interpolate(t("cache.profiles"), { count: String(cacheStatus.profileCount) })
+      : "";
+  }
+
+  for (const row of CACHE_ROWS) {
+    const size = document.querySelector<HTMLElement>(`#cache-size-${row.id}`);
+    if (size) size.textContent = cacheStatus ? formatBytes(sizes.get(row.id) ?? 0) : "—";
+    const check = document.querySelector<HTMLInputElement>(`[data-cache-id="${row.id}"]`);
+    if (check) {
+      check.checked = selectedCache.has(row.id);
+      check.disabled = cacheBusy;
+    }
+  }
+
+  const running = cacheStatus?.running ?? false;
+  const hint = document.querySelector<HTMLElement>("#cache-hint");
+  if (hint) {
+    hint.textContent = running ? t("cache.running") : t("cache.hint");
+    hint.classList.toggle("is-warning", running);
+  }
+
+  const cleanButton = document.querySelector<HTMLButtonElement>("#clean-cache");
+  if (cleanButton) {
+    cleanButton.disabled = cacheBusy || running || selectedCache.size === 0 || !cacheStatus;
+    cleanButton.classList.toggle("is-busy", cacheBusy);
+  }
+  const cleanLabel = document.querySelector<HTMLElement>("#clean-label");
+  if (cleanLabel) cleanLabel.textContent = cacheBusy ? t("cache.cleaning") : t("cache.clean");
+
+  const resetButton = document.querySelector<HTMLButtonElement>("#reset-all");
+  if (resetButton) {
+    resetButton.disabled = resetBusy;
+    resetButton.classList.toggle("is-busy", resetBusy);
+  }
+  const resetLabel = document.querySelector<HTMLElement>("#reset-label");
+  if (resetLabel) resetLabel.textContent = resetBusy ? t("reset.resetting") : t("reset.action");
+}
+
 function showToast(message: string, tone: ToastTone = "info"): void {
   const toast = document.querySelector<HTMLElement>("#toast");
   const text = document.querySelector<HTMLElement>("#toast-message");
@@ -421,6 +620,92 @@ async function loadIconState(): Promise<void> {
   } catch (error) {
     showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
     renderIconState();
+  }
+}
+
+async function loadPolicies(): Promise<void> {
+  try {
+    policies = await getPolicies();
+  } catch (error) {
+    showToast(interpolate(t("tweaks.error"), { error: errorMessage(error) }), "error");
+  }
+  renderTweaks();
+}
+
+async function loadCache(manual = false): Promise<void> {
+  try {
+    cacheStatus = await getCacheStatus();
+    renderCache();
+    if (manual) showToast(t("toast.statusUpdated"), "success");
+  } catch (error) {
+    showToast(interpolate(t("cache.error"), { error: errorMessage(error) }), "error");
+    renderCache();
+  }
+}
+
+async function toggleTweak(id: string, enabled: boolean): Promise<void> {
+  if (policyBusy !== null) return;
+  policyBusy = id;
+  renderTweaks();
+  try {
+    policies = await setPolicy(id, enabled);
+    showToast(t("tweaks.updated"), "success");
+  } catch (error) {
+    showToast(interpolate(t("tweaks.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    policyBusy = null;
+    renderTweaks();
+  }
+}
+
+function selectedCacheBytes(): number {
+  const sizes = new Map((cacheStatus?.categories ?? []).map((item) => [item.id, item.bytes]));
+  let total = 0;
+  for (const id of selectedCache) total += sizes.get(id) ?? 0;
+  return total;
+}
+
+async function handleCleanCache(): Promise<void> {
+  if (cacheBusy) return;
+  if (selectedCache.size === 0) {
+    showToast(t("cache.nothing"), "info");
+    return;
+  }
+  const before = selectedCacheBytes();
+  cacheBusy = true;
+  renderCache();
+  try {
+    cacheStatus = await cleanCache([...selectedCache]);
+    showToast(
+      interpolate(t("cache.done"), {
+        size: formatBytes(Math.max(0, before - selectedCacheBytes())),
+      }),
+      "success",
+    );
+  } catch (error) {
+    showToast(interpolate(t("cache.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    cacheBusy = false;
+    renderCache();
+  }
+}
+
+async function handleResetAll(): Promise<void> {
+  if (resetBusy) return;
+  resetBusy = true;
+  renderCache();
+  try {
+    const outcome = await resetAll();
+    policies = outcome.policies;
+    iconStatus = await getIconStatus();
+    renderTweaks();
+    renderIconState();
+    showToast(t("reset.done"), "success");
+  } catch (error) {
+    showToast(interpolate(t("reset.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    resetBusy = false;
+    renderCache();
   }
 }
 
@@ -582,6 +867,35 @@ function bindEvents(): void {
     void handleRestoreIcon();
   });
 
+  for (const toggle of document.querySelectorAll<HTMLButtonElement>("[data-tweak]")) {
+    toggle.addEventListener("click", () => {
+      const id = toggle.dataset.tweak;
+      if (!id) return;
+      const next = toggle.getAttribute("aria-checked") !== "true";
+      void toggleTweak(id, next);
+    });
+  }
+
+  for (const check of document.querySelectorAll<HTMLInputElement>("[data-cache-id]")) {
+    check.addEventListener("change", () => {
+      const id = check.dataset.cacheId;
+      if (!id) return;
+      if (check.checked) selectedCache.add(id);
+      else selectedCache.delete(id);
+      renderCache();
+    });
+  }
+
+  document.querySelector<HTMLButtonElement>("#refresh-cache")?.addEventListener("click", () => {
+    void loadCache(true);
+  });
+  document.querySelector<HTMLButtonElement>("#clean-cache")?.addEventListener("click", () => {
+    void handleCleanCache();
+  });
+  document.querySelector<HTMLButtonElement>("#reset-all")?.addEventListener("click", () => {
+    void handleResetAll();
+  });
+
   const drop = document.querySelector<HTMLElement>("#icon-drop");
   drop?.addEventListener("click", openIconPicker);
   drop?.addEventListener("keydown", (event) => {
@@ -624,7 +938,10 @@ function bindEvents(): void {
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void refreshChrome();
+    if (document.visibilityState === "visible") {
+      void refreshChrome();
+      void loadCache();
+    }
   });
 }
 
@@ -638,9 +955,12 @@ async function boot(): Promise<void> {
   applyLanguage();
   document.documentElement.classList.add("is-ready");
 
-  await Promise.all([refreshChrome(), loadIconState()]);
+  await Promise.all([refreshChrome(), loadIconState(), loadPolicies(), loadCache()]);
   statusTimer = window.setInterval(() => {
-    if (document.visibilityState === "visible") void refreshChrome();
+    if (document.visibilityState === "visible") {
+      void refreshChrome();
+      void loadCache();
+    }
   }, POLL_INTERVAL_MS);
 
   window.addEventListener("beforeunload", () => {

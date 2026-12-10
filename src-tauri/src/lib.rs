@@ -1,6 +1,27 @@
+mod cache;
 mod chrome;
 mod icon;
 mod locale;
+mod policies;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetOutcome {
+    policies: policies::PolicyStatus,
+    icon_restored: bool,
+}
+
+#[tauri::command]
+fn reset_all() -> Result<ResetOutcome, String> {
+    let policies = policies::reset_policies()?;
+    // Restoring the icon is best-effort: a missing Chrome must not block
+    // clearing policies.
+    let icon_restored = icon::restore_icon().is_ok();
+    Ok(ResetOutcome {
+        policies,
+        icon_restored,
+    })
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -15,6 +36,12 @@ pub fn run() {
             icon::dock_icons,
             icon::apply_icon,
             icon::restore_icon,
+            policies::policies_status,
+            policies::set_policy,
+            policies::reset_policies,
+            cache::cache_status,
+            cache::clean_cache,
+            reset_all,
             locale::system_locale,
         ])
         .setup(|app| {

@@ -21,6 +21,34 @@ export interface DockIcons {
   safari: string;
 }
 
+export interface TweakState {
+  id: string;
+  category: string;
+  enabled: boolean;
+}
+
+export interface PolicyStatus {
+  tweaks: TweakState[];
+  backupAvailable: boolean;
+}
+
+export interface CacheCategory {
+  id: string;
+  bytes: number;
+}
+
+export interface CacheStatus {
+  chromeFound: boolean;
+  profileCount: number;
+  running: boolean;
+  categories: CacheCategory[];
+}
+
+export interface ResetOutcome {
+  policies: PolicyStatus;
+  iconRestored: boolean;
+}
+
 interface TauriInternals {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 }
@@ -107,4 +135,31 @@ export async function applyIcon(): Promise<IconStatus> {
 export async function restoreIcon(): Promise<IconStatus> {
   if (!isTauri()) throw new Error("Icons are available in the desktop app.");
   return invoke<IconStatus>("restore_icon");
+}
+
+export async function getPolicies(): Promise<PolicyStatus> {
+  if (!isTauri()) return { tweaks: [], backupAvailable: false };
+  return invoke<PolicyStatus>("policies_status");
+}
+
+export async function setPolicy(id: string, enabled: boolean): Promise<PolicyStatus> {
+  if (!isTauri()) throw new Error("Chrome tweaks are available in the desktop app.");
+  return invoke<PolicyStatus>("set_policy", { id, enabled });
+}
+
+export async function getCacheStatus(): Promise<CacheStatus> {
+  if (!isTauri()) {
+    return { chromeFound: false, profileCount: 0, running: false, categories: [] };
+  }
+  return invoke<CacheStatus>("cache_status");
+}
+
+export async function cleanCache(ids: string[]): Promise<CacheStatus> {
+  if (!isTauri()) throw new Error("Cache cleanup is available in the desktop app.");
+  return invoke<CacheStatus>("clean_cache", { ids });
+}
+
+export async function resetAll(): Promise<ResetOutcome> {
+  if (!isTauri()) throw new Error("Reset is available in the desktop app.");
+  return invoke<ResetOutcome>("reset_all");
 }

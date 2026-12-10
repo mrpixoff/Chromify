@@ -1,0 +1,391 @@
+use plist::{Dictionary, Value};
+use serde::Serialize;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+const DOMAIN: &str = "com.google.Chrome";
+
+#[derive(Clone, Copy)]
+enum PolicyValue {
+    Bool(bool),
+    Int(i64),
+}
+
+impl PolicyValue {
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            PolicyValue::Bool(expected) => value.as_boolean() == Some(expected),
+            PolicyValue::Int(expected) => value.as_signed_integer() == Some(expected),
+        }
+    }
+
+    fn to_plist(self) -> Value {
+        match self {
+            PolicyValue::Bool(value) => Value::Boolean(value),
+            PolicyValue::Int(value) => Value::Integer(value.into()),
+        }
+    }
+}
+
+struct Tweak {
+    id: &'static str,
+    category: &'static str,
+    keys: &'static [(&'static str, PolicyValue)],
+}
+
+/// Every tweak maps to real, documented Chrome policies. All of them represent
+/// the "off / privacy-first" state, so a fresh install starts unmodified.
+const TWEAKS: &[Tweak] = &[
+    Tweak {
+        id: "lens",
+        category: "interface",
+        keys: &[
+            ("GoogleLensDesktopEnabled", PolicyValue::Bool(false)),
+            ("LensOverlaySettings", PolicyValue::Int(1)),
+        ],
+    },
+    Tweak {
+        id: "sideSearch",
+        category: "interface",
+        keys: &[("SideSearchEnabled", PolicyValue::Bool(false))],
+    },
+    Tweak {
+        id: "ntpCards",
+        category: "interface",
+        keys: &[("NTPCardsVisible", PolicyValue::Bool(false))],
+    },
+    Tweak {
+        id: "passwordPrompts",
+        category: "interface",
+        keys: &[
+            ("PasswordManagerEnabled", PolicyValue::Bool(false)),
+            ("AutofillAddressEnabled", PolicyValue::Bool(false)),
+        ],
+    },
+    Tweak {
+        id: "backgroundMode",
+        category: "privacy",
+        keys: &[("BackgroundModeEnabled", PolicyValue::Bool(false))],
+    },
+    Tweak {
+        id: "metrics",
+        category: "privacy",
+        keys: &[("MetricsReportingEnabled", PolicyValue::Bool(false))],
+    },
+    Tweak {
+        id: "browserSignin",
+        category: "privacy",
+        keys: &[("BrowserSignin", PolicyValue::Int(0))],
+    },
+    Tweak {
+        id: "keystone",
+        category: "privacy",
+        keys: &[("UpdateDefault", PolicyValue::Int(0))],
+    },
+];
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TweakState {
+    pub id: String,
+    pub category: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyStatus {
+    pub tweaks: Vec<TweakState>,
+    pub backup_available: bool,
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let dir = PathBuf::from(home).join(".config").join("chromify");
+    fs::create_dir_all(&dir).map_err(|error| format!("Could not create config folder: {error}"))?;
+    Ok(dir)
+}
+
+fn backup_path() -> Result<PathBuf, String> {
+    Ok(config_dir()?.join("backup.plist"))
+}
+
+fn find_tweak(id: &str) -> Option<&'static Tweak> {
+    TWEAKS.iter().find(|tweak| tweak.id == id)
+}
+
+fn known_keys() -> impl Iterator<Item = &'static str> {
+    TWEAKS.iter().flat_map(|tweak| tweak.keys.iter().map(|(key, _)| *key))
+}
+
+fn tweak_enabled(dict: &Dictionary, tweak: &Tweak) -> bool {
+    tweak
+        .keys
+        .iter()
+        .all(|(key, expected)| dict.get(key).is_some_and(|value| expected.matches(value)))
+}
+
+#[cfg(test)]
+fn apply_tweak(dict: &mut Dictionary, tweak: &Tweak) {
+    for (key, value) in tweak.keys {
+        dict.insert((*key).to_string(), value.to_plist());
+    }
+}
+
+#[cfg(test)]
+fn revert_tweak(dict: &mut Dictionary, tweak: &Tweak) {
+    for (key, _) in tweak.keys {
+        dict.remove(*key);
+    }
+}
+
+/// Returns the value that each known key should take to roll back to `backup`.
+fn restore_targets(backup: &Dictionary) -> Vec<(&'static str, Option<Value>)> {
+    known_keys()
+        .map(|key| (key, backup.get(key).cloned()))
+        .collect()
+}
+
+fn read_domain() -> Dictionary {
+    let output = Command::new("/usr/bin/defaults")
+        .args(["export", DOMAIN, "-"])
+        .output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            if let Ok(value) = Value::from_reader(std::io::Cursor::new(output.stdout)) {
+                if let Some(dict) = value.as_dictionary() {
+                    return dict.clone();
+                }
+            }
+        }
+    }
+    Dictionary::new()
+}
+
+fn write_value(key: &str, value: &Value) -> Result<(), String> {
+    let mut command = Command::new("/usr/bin/defaults");
+    command.args(["write", DOMAIN, key]);
+    match value {
+        Value::Boolean(flag) => {
+            command.args(["-bool", if *flag { "YES" } else { "NO" }]);
+        }
+        Value::Integer(number) => {
+            command.args(["-int", &number.to_string()]);
+        }
+        Value::Real(number) => {
+            command.args(["-float", &number.to_string()]);
+        }
+        Value::String(text) => {
+            command.arg("-string").arg(text);
+        }
+        _ => return Err("Unsupported preference value type.".to_string()),
+    }
+    let status = command
+        .status()
+        .map_err(|error| format!("Could not write the Chrome preference: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("macOS refused to write the Chrome preference.".to_string())
+    }
+}
+
+fn delete_key(key: &str) {
+    let _ = Command::new("/usr/bin/defaults")
+        .args(["delete", DOMAIN, key])
+        .status();
+}
+
+fn ensure_backup() -> Result<(), String> {
+    let path = backup_path()?;
+    if path.is_file() {
+        return Ok(());
+    }
+
+    let exported = Command::new("/usr/bin/defaults")
+        .args(["export", DOMAIN, "-"])
+        .output();
+
+    let bytes = match exported {
+        Ok(output) if output.status.success() => output.stdout,
+        _ => {
+            let mut dict = Dictionary::new();
+            dict.insert("chromify.empty".to_string(), Value::Boolean(true));
+            let mut bytes = Vec::new();
+            Value::Dictionary(dict)
+                .to_writer_xml(&mut bytes)
+                .map_err(|error| format!("Could not create the policy backup: {error}"))?;
+            bytes
+        }
+    };
+
+    fs::write(&path, bytes).map_err(|error| format!("Could not save the policy backup: {error}"))
+}
+
+fn read_backup() -> Option<Dictionary> {
+    let path = backup_path().ok()?;
+    let value = Value::from_file(path).ok()?;
+    value.as_dictionary().cloned()
+}
+
+#[tauri::command]
+pub fn policies_status() -> PolicyStatus {
+    let dict = read_domain();
+    PolicyStatus {
+        tweaks: TWEAKS
+            .iter()
+            .map(|tweak| TweakState {
+                id: tweak.id.to_string(),
+                category: tweak.category.to_string(),
+                enabled: tweak_enabled(&dict, tweak),
+            })
+            .collect(),
+        backup_available: backup_path().map(|path| path.is_file()).unwrap_or(false),
+    }
+}
+
+#[tauri::command]
+pub fn set_policy(id: String, enabled: bool) -> Result<PolicyStatus, String> {
+    let tweak = find_tweak(&id).ok_or_else(|| format!("Unknown tweak: {id}"))?;
+    ensure_backup()?;
+
+    if enabled {
+        for (key, value) in tweak.keys {
+            write_value(key, &value.to_plist())?;
+        }
+    } else {
+        for (key, _) in tweak.keys {
+            delete_key(key);
+        }
+    }
+
+    Ok(policies_status())
+}
+
+#[tauri::command]
+pub fn reset_policies() -> Result<PolicyStatus, String> {
+    ensure_backup()?;
+    let backup = read_backup().unwrap_or_default();
+
+    for (key, value) in restore_targets(&backup) {
+        // Ignore the marker used for an originally-empty domain.
+        if key == "chromify.empty" {
+            continue;
+        }
+        match value {
+            Some(value) => write_value(key, &value)?,
+            None => delete_key(key),
+        }
+    }
+
+    Ok(policies_status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict_with(pairs: &[(&str, Value)]) -> Dictionary {
+        let mut dict = Dictionary::new();
+        for (key, value) in pairs {
+            dict.insert((*key).to_string(), value.clone());
+        }
+        dict
+    }
+
+    #[test]
+    fn tweak_detection_requires_all_keys_to_match() {
+        let tweak = find_tweak("lens").expect("lens tweak");
+        let full = dict_with(&[
+            ("GoogleLensDesktopEnabled", Value::Boolean(false)),
+            ("LensOverlaySettings", Value::Integer(1.into())),
+        ]);
+        assert!(tweak_enabled(&full, tweak));
+
+        let partial = dict_with(&[("GoogleLensDesktopEnabled", Value::Boolean(false))]);
+        assert!(!tweak_enabled(&partial, tweak));
+
+        let wrong = dict_with(&[
+            ("GoogleLensDesktopEnabled", Value::Boolean(true)),
+            ("LensOverlaySettings", Value::Integer(1.into())),
+        ]);
+        assert!(!tweak_enabled(&wrong, tweak));
+    }
+
+    #[test]
+    fn applying_and_reverting_restores_the_dictionary() {
+        let original = dict_with(&[
+            ("SomeOtherKey", Value::String("keep".into())),
+            ("BackgroundModeEnabled", Value::Boolean(true)),
+        ]);
+        let mut working = original.clone();
+
+        apply_tweak(&mut working, find_tweak("backgroundMode").unwrap());
+        assert_eq!(working.get("BackgroundModeEnabled").unwrap().as_boolean(), Some(false));
+
+        revert_tweak(&mut working, find_tweak("backgroundMode").unwrap());
+        assert!(!working.contains_key("BackgroundModeEnabled"));
+        assert_eq!(working.get("SomeOtherKey").unwrap().as_string(), Some("keep"));
+    }
+
+    #[test]
+    fn reset_restores_backed_up_values_and_drops_new_keys() {
+        let backup = dict_with(&[("MetricsReportingEnabled", Value::Boolean(true))]);
+        let mut current = backup.clone();
+        apply_tweak(&mut current, find_tweak("metrics").unwrap());
+        apply_tweak(&mut current, find_tweak("ntpCards").unwrap());
+        assert_eq!(current.get("MetricsReportingEnabled").unwrap().as_boolean(), Some(false));
+        assert!(current.contains_key("NTPCardsVisible"));
+
+        for (key, value) in restore_targets(&backup) {
+            match value {
+                Some(value) => {
+                    current.insert(key.to_string(), value);
+                }
+                None => {
+                    current.remove(key);
+                }
+            }
+        }
+
+        assert_eq!(current.get("MetricsReportingEnabled").unwrap().as_boolean(), Some(true));
+        assert!(!current.contains_key("NTPCardsVisible"));
+    }
+
+    #[test]
+    fn backup_plist_round_trips_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("chromify-policy-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("backup.plist");
+
+        let dict = dict_with(&[
+            ("MetricsReportingEnabled", Value::Boolean(false)),
+            ("BrowserSignin", Value::Integer(0.into())),
+        ]);
+        Value::Dictionary(dict.clone()).to_file_xml(&path).unwrap();
+        let loaded = Value::from_file(&path).unwrap();
+        assert_eq!(loaded.as_dictionary(), Some(&dict));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_tweak_id_is_unique_and_known() {
+        let mut ids: Vec<&str> = TWEAKS.iter().map(|tweak| tweak.id).collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count);
+        for tweak in TWEAKS {
+            assert!(find_tweak(tweak.id).is_some());
+            assert!(!tweak.keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn backup_path_lives_in_the_config_folder() {
+        let path = backup_path().expect("backup path");
+        assert!(path.to_string_lossy().ends_with(".config/chromify/backup.plist"));
+    }
+}
