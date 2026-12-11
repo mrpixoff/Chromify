@@ -4,7 +4,7 @@
 
 ## Текущий статус
 
-**Этап 3 завершён. Ожидаем команду «продолжай» для Этапа 4.**
+**Этап 4 завершён: Новая вкладка и расширения удалены, добавлены карточка «ИИ в Chrome» и «Поисковики и !бэнги», всё проверено вживую, собран и установлен релиз.**
 
 - Продукт: нативная macOS-утилита Chromify на Tauri 2 + чистый TypeScript/HTML/CSS.
 - Архитектура: без фоновых демонов, без Menu Bar extra; окно запускается по требованию.
@@ -215,10 +215,72 @@
 - Политики применяются к `com.google.Chrome` в пользовательском домене; для вступления в силу нужен перезапуск Chrome (в интерфейсе есть подсказка).
 - Светлая тема по-прежнему вне рамок.
 
-## Следующий шаг — Этап 4
+## Этап 4 — отказ от расширений, ИИ-политики и !бэнги
 
-1. Генератор локального расширения Новой вкладки (Manifest V3) в `~/.config/chromify/newtab-ext/`.
-2. Конструктор: перетаскивание/масштаб строки поиска, редактируемый заголовок, сохранение в `localStorage`.
-3. Переключатель поисковиков на один запрос (Google · Яндекс · DuckDuckGo · Perplexity · YouTube · GitHub + свой URL).
-4. Лёгкие анимированные фоны с остановкой по `visibilitychange`.
-5. Финальный интеграционный тест (cargo test, npm build, тестовый профиль, manifest), скриншоты EN/RU и newtab-preview, релизная сборка `.app`/`.dmg` и README EN+RU.
+### Решение об отказе от Новой вкладки
+
+Chrome 158 stable перестал принимать `--load-extension` («--load-extension is not allowed in Google Chrome, ignoring.»), поэтому установка локального расширения Новой вкладки через Chromify стала нерабочей. Генератор `newtab.rs`, его команды, карточка, API, стили, словари и `~/.config/chromify/newtab-ext/` удалены; `reset_all` больше не трогает расширения. Родная Новая вкладка Chrome остаётся нетронутой.
+
+### Сделано
+
+- Карточка **«ИИ в Chrome»** (`category: "ai"`):
+  - 8 независимых политик: `AIModeSettings=1`, `GeminiSettings=1`, `GenAILocalFoundationalModelSettings=1`, `HelpMeWriteSettings=2`, `HistorySearchSettings=2`, `TabCompareSettings=2`, `CreateThemesSettings=2`, `DevToolsGenAiSettings=2`;
+  - все выключены по умолчанию, каждая с подсказкой `?` EN/RU;
+  - общий `GenAiDefaultSettings` намеренно не выставляется — тест это проверяет;
+  - ИИ убран из общей карточки интерфейса, `SideSearchEnabled` переформулирован без упоминания ИИ.
+- Rust-модуль `src-tauri/src/bangs.rs`:
+  - 40 встроенных ключей (`!g`, `!ya`, `!ddg`, `!b`, `!br`, `!px`, `!gpt`, `!cl`, `!gm`, `!ds`, `!yt`, `!ytm`, `!tw`, `!vk`, `!kp`, `!imdb`, `!sp`, `!ym`, `!gh`, `!gl`, `!so`, `!mdn`, `!rs`, `!cr`, `!npm`, `!pypi`, `!arch`, `!hn`, `!hf`, `!w`, `!wen`, `!tr`, `!gtr`, `!dl`, `!r`, `!hb`, `!ymap`, `!gmap`, `!oz`, `!wb`);
+  - свои поисковики в `~/.config/chromify/bangs-custom.json` (короткое имя, название, URL с `{searchTerms}`);
+  - статус, добавление, применение и сброс; запись в SQLite-таблицу `keywords` профиля `Default` через системный `/usr/bin/sqlite3`;
+  - при запущенном Chrome запись блокируется (кроме изолированного `CHROMIFY_CHROME_ROOT`);
+  - авто-бекап `Web Data` в `~/.config/chromify/Web Data.bak`;
+  - строки Chromify помечаются `sync_guid='chromify:<keyword>'` и учитываются в `bangs-managed.json`; существующие пользовательские ключи не перезаписываются и не присваиваются;
+  - `reset_all` вызывает `bangs_reset` и удаляет только строки Chromify.
+- Интерфейс:
+  - карточка «Поисковики и !бэнги» с фильтром, чекбоксами в две колонки, формой «+ Добавить свой» и кнопками применения/сброса;
+  - счётчик выбранных, подсказка о Tab/пробеле и предупреждение при запущенном Chrome;
+  - окно осталось `520×780`;
+  - добавлены EN/RU строки для всех новых элементов и `data-i18n-placeholder`.
+- Релиз: `Chromify.app` собран, подписан ad hoc (`codesign -s -`, потому что identity `Chromify Local Sign` на машине нет), установлен в `/Applications`; собран `Chromify-macOS-AppleSilicon.dmg`.
+
+### Ключевые файлы
+
+- `src-tauri/src/bangs.rs` — встроенные/свои ключи, SQL, манифест, live-тест.
+- `src-tauri/src/policies.rs` — 8 ИИ-политик и live-тесты.
+- `src-tauri/src/lib.rs` — команды бэнгов, `bangs_cleared` в `reset_all`, live-тест сброса.
+- `src-tauri/src/cache.rs` — live-тест очистки на копии профиля.
+- `src-tauri/src/icon.rs` — `CHROMIFY_CONFIG_DIR`, live-тест иконки.
+- `src/main.ts`, `src/lib/api.ts`, `src/styles.css` — карточки ИИ и бэнгов.
+- `src/i18n/dictionaries.ts` — EN/RU строки этапа.
+- `docs/screenshots/stage-4-en.png`, `docs/screenshots/stage-4-ru.png` — обе карточки (композит из двух состояний окна).
+- `README.md` — двуязычное описание, сборка, тестовые переменные.
+- `Chromify-macOS-AppleSilicon.dmg`.
+
+### Проверки
+
+- `npm test` — **15 passed, 0 failed**.
+- `cargo test` — **30 passed, 0 failed, 7 ignored** (добавлены тесты бэнгов, ИИ-политик и live-сценарии).
+- **Иконка** (`/tmp/ChromifyIconTest.app`, `CHROMIFY_CONFIG_DIR=/tmp/chromify-icon-config`):
+  - `apply: custom_active=true can_restore=true`, ресурс `Icon\r` появился, `app.icns` не изменился (SHA-1 `c4eefc6e…`);
+  - `restore: custom_active=false`, `Icon\r` удалён, SHA-1 `app.icns` тот же.
+- **Политики**:
+  - `live_roundtrip_all_tweaks` → `applied 20 tweaks`, затем `restored baseline for all tweaks`;
+  - `live_apply_ai_subset` записал `AIModeSettings=1`, `GeminiSettings=1`, `HelpMeWriteSettings=2`; остальные ИИ-ключи и `GenAiDefaultSettings` отсутствуют (`defaults read` → not set);
+  - в изолированном профиле `chrome://policy` показывает эти три политики со значениями, а `GenAILocalFoundationalModelSettings`, `HistorySearchSettings`, `TabCompareSettings`, `CreateThemesSettings`, `DevToolsGenAiSettings` и `GenAiDefaultSettings` — «Не задано».
+- **Кэш** (копия профиля `/tmp/chromify-test-profile`):
+  - до: `cache=727141`, `serviceWorker=561825` байт;
+  - после: `cache=0`, `serviceWorker=0`;
+  - SHA-1 `Cookies` и `Bookmarks` до/после совпали (`c23aafc2…`, `8b340172…`); History/Bookmarks/Cookies на месте.
+- **!бэнги** (копия `Web Data`, 42 исходных ключа):
+  - `live_bangs_roundtrip`: после применения добавлены `!yt` и `!gh` (managed 2), после сброса удалены (managed 0), все 42 исходных ключа целы;
+  - `live_reset_all_clears_bangs`: до `!yt`; после `reset_all` — `!yt` нет, `google.com` остался, 3 ИИ-политики сняты.
+- **Скриншоты**: `stage-4-en.png` и `stage-4-ru.png` сняты с живого окна, показывают карточку ИИ и карточку поисковиков с формой добавления.
+- **Релиз**: `npx tauri build` → `Chromify.app` (4.3 MiB) и DMG (2.6 MiB); `codesign --verify --deep --strict` → OK, `Signature=adhoc`; DMG SHA-256 `2a207a4f…`.
+
+### Известные ограничения этапа
+
+- Запись `keywords` в живой профиль не выполнялась при запущенном Chrome: проверка шла на полной копии `Web Data`, как и требует блокировка.
+- Бэнги применяются только к профилю `Default`.
+- Возможности Chrome ограничены его политиками: отключение функции в интерфейсе не блокирует сайт `google.com` или `gemini.google.com`.
+- Сборка подписана ad hoc; нотаризация не выполнялась.
+- Светлая тема по-прежнему вне рамок.

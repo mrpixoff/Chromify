@@ -17,6 +17,9 @@ const CATEGORIES: &[(&str, &[&str])] = &[
 ];
 
 fn chrome_root() -> Result<PathBuf, String> {
+    if let Some(root) = std::env::var_os("CHROMIFY_CHROME_ROOT") {
+        return Ok(PathBuf::from(root));
+    }
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     Ok(PathBuf::from(home)
         .join("Library")
@@ -159,7 +162,10 @@ pub fn cache_status() -> CacheStatus {
 
 #[tauri::command]
 pub fn clean_cache(ids: Vec<String>) -> Result<CacheStatus, String> {
-    if chrome_running() {
+    // A custom root is a test/isolated profile; the user's main Chrome being
+    // open must not block cleaning an unrelated folder.
+    let isolated = std::env::var_os("CHROMIFY_CHROME_ROOT").is_some();
+    if !isolated && chrome_running() {
         return Err("Chrome is running. Quit it first, then clean the cache.".to_string());
     }
     let allowed: Vec<String> = CATEGORIES
@@ -295,5 +301,25 @@ mod tests {
                 assert!(!lowered.contains("extensions"));
             }
         }
+    }
+
+    /// Live clean against a copied profile:
+    /// `CHROMIFY_LIVE_ROOT=/tmp/chromify-test-profile \
+    ///  cargo test live_clean_custom_root -- --ignored --nocapture`
+    #[test]
+    #[ignore = "deletes cache folders in the root named by CHROMIFY_LIVE_ROOT"]
+    fn live_clean_custom_root() {
+        let root = PathBuf::from(
+            std::env::var("CHROMIFY_LIVE_ROOT").expect("CHROMIFY_LIVE_ROOT is required"),
+        );
+        let before = scan_root(&root);
+        eprintln!("before: profiles={} categories={:?}", before.0, before.1);
+        clean_root(
+            &root,
+            &["cache".to_string(), "serviceWorker".to_string()],
+        )
+        .expect("clean");
+        let after = scan_root(&root);
+        eprintln!("after: profiles={} categories={:?}", after.0, after.1);
     }
 }

@@ -1,6 +1,9 @@
 import {
+  addBang,
+  applyBangs,
   applyIcon,
   cleanCache,
+  getBangs,
   getCacheStatus,
   getChromeStatus,
   getDockIcons,
@@ -9,11 +12,12 @@ import {
   getSystemLocale,
   launchTestProfile,
   previewIcon,
-  previewPresetIcon,
   resetAll,
+  resetBangs,
   restartChrome,
   restoreIcon,
   setPolicy,
+  type BangsStatus,
   type CacheStatus,
   type ChromeStatus,
   type IconPreview,
@@ -37,26 +41,117 @@ interface TweakMeta {
   id: string;
   title: TranslationKey;
   meta: TranslationKey;
+  tip: TranslationKey;
 }
 
 const INTERFACE_TWEAKS: TweakMeta[] = [
-  { id: "lens", title: "tweaks.lens", meta: "tweaks.lensMeta" },
-  { id: "sideSearch", title: "tweaks.sideSearch", meta: "tweaks.sideSearchMeta" },
-  { id: "ntpCards", title: "tweaks.ntpCards", meta: "tweaks.ntpCardsMeta" },
-  { id: "passwordPrompts", title: "tweaks.passwordPrompts", meta: "tweaks.passwordPromptsMeta" },
+  { id: "lens", title: "tweaks.lens", meta: "tweaks.lensMeta", tip: "tweaks.lensTip" },
+  {
+    id: "sideSearch",
+    title: "tweaks.sideSearch",
+    meta: "tweaks.sideSearchMeta",
+    tip: "tweaks.sideSearchTip",
+  },
+  {
+    id: "ntpCards",
+    title: "tweaks.ntpCards",
+    meta: "tweaks.ntpCardsMeta",
+    tip: "tweaks.ntpCardsTip",
+  },
+  {
+    id: "passwordPrompts",
+    title: "tweaks.passwordPrompts",
+    meta: "tweaks.passwordPromptsMeta",
+    tip: "tweaks.passwordPromptsTip",
+  },
+  {
+    id: "tabSearch",
+    title: "tweaks.tabSearch",
+    meta: "tweaks.tabSearchMeta",
+    tip: "tweaks.tabSearchTip",
+  },
+  {
+    id: "promotions",
+    title: "tweaks.promotions",
+    meta: "tweaks.promotionsMeta",
+    tip: "tweaks.promotionsTip",
+  },
 ];
 
-const PRIVACY_TWEAKS: TweakMeta[] = [
-  { id: "backgroundMode", title: "tweaks.backgroundMode", meta: "tweaks.backgroundModeMeta" },
-  { id: "metrics", title: "tweaks.metrics", meta: "tweaks.metricsMeta" },
-  { id: "browserSignin", title: "tweaks.browserSignin", meta: "tweaks.browserSigninMeta" },
-  { id: "keystone", title: "tweaks.keystone", meta: "tweaks.keystoneMeta" },
+const PRIVACY_TWEAKS: TweakMeta[] = [  {
+    id: "backgroundMode",
+    title: "tweaks.backgroundMode",
+    meta: "tweaks.backgroundModeMeta",
+    tip: "tweaks.backgroundModeTip",
+  },
+  {
+    id: "metrics",
+    title: "tweaks.metrics",
+    meta: "tweaks.metricsMeta",
+    tip: "tweaks.metricsTip",
+  },
+  {
+    id: "browserSignin",
+    title: "tweaks.browserSignin",
+    meta: "tweaks.browserSigninMeta",
+    tip: "tweaks.browserSigninTip",
+  },
+  {
+    id: "keystone",
+    title: "tweaks.keystone",
+    meta: "tweaks.keystoneMeta",
+    tip: "tweaks.keystoneTip",
+  },
+  {
+    id: "httpsOnly",
+    title: "tweaks.httpsOnly",
+    meta: "tweaks.httpsOnlyMeta",
+    tip: "tweaks.httpsOnlyTip",
+  },
+  {
+    id: "manifestV2",
+    title: "tweaks.manifestV2",
+    meta: "tweaks.manifestV2Meta",
+    tip: "tweaks.manifestV2Tip",
+  },
 ];
 
-const CACHE_ROWS: { id: string; title: TranslationKey; meta: TranslationKey }[] = [
-  { id: "cache", title: "cache.cache", meta: "cache.cacheMeta" },
-  { id: "serviceWorker", title: "cache.serviceWorker", meta: "cache.serviceWorkerMeta" },
+const AI_TWEAKS: TweakMeta[] = [
+  { id: "aiMode", title: "ai.mode", meta: "ai.modeMeta", tip: "ai.modeTip" },
+  { id: "gemini", title: "ai.gemini", meta: "ai.geminiMeta", tip: "ai.geminiTip" },
+  { id: "localModel", title: "ai.localModel", meta: "ai.localModelMeta", tip: "ai.localModelTip" },
+  {
+    id: "helpMeWrite",
+    title: "ai.helpMeWrite",
+    meta: "ai.helpMeWriteMeta",
+    tip: "ai.helpMeWriteTip",
+  },
+  {
+    id: "historySearch",
+    title: "ai.historySearch",
+    meta: "ai.historySearchMeta",
+    tip: "ai.historySearchTip",
+  },
+  { id: "tabCompare", title: "ai.tabCompare", meta: "ai.tabCompareMeta", tip: "ai.tabCompareTip" },
+  {
+    id: "createThemes",
+    title: "ai.createThemes",
+    meta: "ai.createThemesMeta",
+    tip: "ai.createThemesTip",
+  },
+  { id: "devtoolsAi", title: "ai.devtoolsAi", meta: "ai.devtoolsAiMeta", tip: "ai.devtoolsAiTip" },
 ];
+
+const CACHE_ROWS: { id: string; title: TranslationKey; meta: TranslationKey; tip: TranslationKey }[] =
+  [
+    { id: "cache", title: "cache.cache", meta: "cache.cacheMeta", tip: "cache.cacheTip" },
+    {
+      id: "serviceWorker",
+      title: "cache.serviceWorker",
+      meta: "cache.serviceWorkerMeta",
+      tip: "cache.serviceWorkerTip",
+    },
+  ];
 
 const LANGUAGE_KEY = "chromify.language";
 const POLL_INTERVAL_MS = 5_000;
@@ -76,10 +171,14 @@ let pendingPreview: IconPreview | null = null;
 let iconBusy: IconBusyAction = null;
 let policies: PolicyStatus | null = null;
 let cacheStatus: CacheStatus | null = null;
+let bangs: BangsStatus | null = null;
 let policyBusy: string | null = null;
 let cacheBusy = false;
+let bangsBusy = false;
 let resetBusy = false;
 let selectedCache = new Set<string>(["cache", "serviceWorker"]);
+let selectedBangs = new Set<string>();
+let bangFilter = "";
 let statusTimer: number | undefined;
 let toastTimer: number | undefined;
 
@@ -122,11 +221,18 @@ function timeLabel(date: Date): string {
   });
 }
 
+function hint(tip: TranslationKey): string {
+  return `<span class="hint" tabindex="0" role="note"><span class="hint__mark" aria-hidden="true">?</span><span class="hint__tip" data-i18n="${tip}"></span></span>`;
+}
+
 function tweakRow(item: TweakMeta): string {
   return `
           <div class="setting-row">
             <div class="setting-row__text">
-              <span class="setting-title" data-i18n="${item.title}"></span>
+              <span class="setting-title-line">
+                <span class="setting-title" data-i18n="${item.title}"></span>
+                ${hint(item.tip)}
+              </span>
               <span class="setting-meta" data-i18n="${item.meta}"></span>
             </div>
             <button
@@ -196,7 +302,10 @@ function template(): string {
         <div class="group-body">
           <div class="setting-row">
             <div class="setting-row__text">
-              <span class="setting-title" data-i18n="chrome.testProfile"></span>
+              <span class="setting-title-line">
+                <span class="setting-title" data-i18n="chrome.testProfile"></span>
+                ${hint("chrome.testProfileTip")}
+              </span>
               <span class="setting-meta" data-i18n="chrome.testProfileMeta"></span>
             </div>
             <button class="button" id="test-profile" type="button">
@@ -244,9 +353,6 @@ function template(): string {
           <button class="button" id="choose-icon" type="button">
             <span data-i18n="icon.choose"></span>
           </button>
-          <button class="button" id="preset-icon" type="button">
-            <span data-i18n="icon.preset"></span>
-          </button>
         </div>
 
         <div class="icon-footer">
@@ -290,6 +396,21 @@ function template(): string {
         </div>
       </section>
 
+      <section class="glass group group--ai">
+        <div class="group-header">
+          <h2 class="group-title-line">
+            <span data-i18n="ai.title"></span>
+            ${hint("ai.note")}
+          </h2>
+        </div>
+        <div class="group-body">
+          ${tweakRows(AI_TWEAKS)}
+        </div>
+        <div class="group-footer">
+          <span class="group-note" data-i18n="tweaks.restartHint"></span>
+        </div>
+      </section>
+
       <section class="glass group">
         <div class="group-header">
           <h2 data-i18n="cache.title"></h2>
@@ -307,7 +428,10 @@ function template(): string {
             <label class="cache-select">
               <input class="cache-check" type="checkbox" data-cache-id="${row.id}" checked />
               <span class="setting-row__text">
-                <span class="setting-title" data-i18n="${row.title}"></span>
+                <span class="setting-title-line">
+                  <span class="setting-title" data-i18n="${row.title}"></span>
+                  ${hint(row.tip)}
+                </span>
                 <span class="setting-meta" data-i18n="${row.meta}"></span>
               </span>
             </label>
@@ -323,6 +447,77 @@ function template(): string {
         </div>
       </section>
 
+      <section class="glass group group--bangs">
+        <div class="group-header">
+          <h2 class="group-title-line">
+            <span data-i18n="bangs.title"></span>
+            ${hint("bangs.tip")}
+          </h2>
+          <span class="group-count" id="bangs-count"></span>
+        </div>
+
+        <div class="bangs-toolbar">
+          <input
+            class="text-input"
+            id="bangs-filter"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            data-i18n-placeholder="bangs.filter"
+          />
+        </div>
+
+        <div class="bangs-list" id="bangs-list" role="group" data-i18n-aria="bangs.title"></div>
+
+        <div class="bangs-custom">
+          <span class="bangs-custom__title" data-i18n="bangs.customTitle"></span>
+          <div class="bangs-custom__grid">
+            <input
+              class="text-input"
+              id="bang-short"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              data-i18n-placeholder="bangs.shortPlaceholder"
+              data-i18n-aria="bangs.short"
+            />
+            <input
+              class="text-input"
+              id="bang-name"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              data-i18n-placeholder="bangs.name"
+              data-i18n-aria="bangs.name"
+            />
+            <input
+              class="text-input bangs-custom__url"
+              id="bang-url"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              data-i18n-placeholder="bangs.urlPlaceholder"
+              data-i18n-aria="bangs.url"
+            />
+            <button class="button bangs-custom__add" id="bang-add" type="button">
+              <span data-i18n="bangs.add"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="group-footer group-footer--split">
+          <span class="group-note" id="bangs-note" data-i18n="bangs.ready"></span>
+          <div class="button-row">
+            <button class="button" id="bangs-reset" type="button">
+              <span data-i18n="bangs.reset"></span>
+            </button>
+            <button class="button button--primary" id="bangs-apply" type="button">
+              <span id="bangs-apply-label" data-i18n="bangs.apply"></span>
+            </button>
+          </div>
+        </div>
+      </section>
+
       <section class="glass group">
         <div class="group-header">
           <h2 data-i18n="reset.title"></h2>
@@ -330,7 +525,10 @@ function template(): string {
         <div class="group-body">
           <div class="setting-row">
             <div class="setting-row__text">
-              <span class="setting-title" data-i18n="reset.row"></span>
+              <span class="setting-title-line">
+                <span class="setting-title" data-i18n="reset.row"></span>
+                ${hint("reset.tip")}
+              </span>
               <span class="setting-meta" data-i18n="reset.meta"></span>
             </div>
             <button class="button button--danger" id="reset-all" type="button">
@@ -360,6 +558,10 @@ function applyLanguage(): void {
     const key = element.dataset.i18nAria as TranslationKey | undefined;
     if (key) element.setAttribute("aria-label", t(key));
   }
+  for (const element of document.querySelectorAll<HTMLInputElement>("[data-i18n-placeholder]")) {
+    const key = element.dataset.i18nPlaceholder as TranslationKey | undefined;
+    if (key) element.placeholder = t(key);
+  }
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-lang]")) {
     const active = button.dataset.lang === language;
     button.classList.toggle("is-active", active);
@@ -373,6 +575,7 @@ function applyLanguage(): void {
   renderIconState();
   renderTweaks();
   renderCache();
+  renderBangs();
 }
 
 function renderStatus(): void {
@@ -457,7 +660,6 @@ function renderIconState(): void {
   const applyButton = document.querySelector<HTMLButtonElement>("#apply-icon");
   const restoreButton = document.querySelector<HTMLButtonElement>("#restore-icon");
   const chooseButton = document.querySelector<HTMLButtonElement>("#choose-icon");
-  const presetButton = document.querySelector<HTMLButtonElement>("#preset-icon");
   const meta = document.querySelector<HTMLElement>("#icon-meta");
   const applyLabel = document.querySelector<HTMLElement>("#apply-label");
   const restoreLabel = document.querySelector<HTMLElement>("#restore-label");
@@ -494,7 +696,6 @@ function renderIconState(): void {
     restoreButton.disabled = iconBusy !== null || !(iconStatus?.canRestore ?? false);
   }
   if (chooseButton) chooseButton.disabled = iconBusy === "apply" || iconBusy === "restore";
-  if (presetButton) presetButton.disabled = iconBusy === "apply" || iconBusy === "restore";
 
   if (applyLabel) {
     applyLabel.textContent = iconBusy === "apply" ? t("icon.applying") : t("icon.apply");
@@ -575,6 +776,74 @@ function renderCache(): void {
   if (resetLabel) resetLabel.textContent = resetBusy ? t("reset.resetting") : t("reset.action");
 }
 
+function renderBangs(): void {
+  const list = document.querySelector<HTMLElement>("#bangs-list");
+  const count = document.querySelector<HTMLElement>("#bangs-count");
+  if (!list) return;
+
+  list.textContent = "";
+  const query = bangFilter.trim().toLowerCase();
+  const all = bangs?.bangs ?? [];
+  const visible = all.filter(
+    (bang) =>
+      !query || bang.name.toLowerCase().includes(query) || bang.keyword.toLowerCase().includes(query),
+  );
+
+  if (visible.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "bang-empty";
+    empty.textContent = t("bangs.empty");
+    list.append(empty);
+  } else {
+    for (const bang of visible) {
+      const row = document.createElement("label");
+      row.className = "bang-row";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "bang-check";
+      check.checked = selectedBangs.has(bang.id);
+      check.disabled = bangsBusy;
+      check.dataset.bangId = bang.id;
+      const key = document.createElement("code");
+      key.className = "bang-key";
+      key.textContent = bang.keyword;
+      const name = document.createElement("span");
+      name.className = "bang-name";
+      name.textContent = bang.name;
+      if (!bang.builtin) {
+        const tag = document.createElement("span");
+        tag.className = "bang-tag";
+        tag.textContent = "+";
+        row.append(check, key, name, tag);
+      } else {
+        row.append(check, key, name);
+      }
+      list.append(row);
+    }
+  }
+
+  if (count) count.textContent = interpolate(t("bangs.count"), { count: String(selectedBangs.size) });
+
+  const running = bangs?.chromeRunning ?? false;
+  const note = document.querySelector<HTMLElement>("#bangs-note");
+  if (note) {
+    note.textContent = running ? t("bangs.running") : t("bangs.ready");
+    note.classList.toggle("is-warning", running);
+  }
+
+  const apply = document.querySelector<HTMLButtonElement>("#bangs-apply");
+  if (apply) {
+    apply.disabled = bangsBusy || running || !bangs;
+    apply.classList.toggle("is-busy", bangsBusy);
+  }
+  const applyLabel = document.querySelector<HTMLElement>("#bangs-apply-label");
+  if (applyLabel) applyLabel.textContent = bangsBusy ? t("bangs.applying") : t("bangs.apply");
+  const reset = document.querySelector<HTMLButtonElement>("#bangs-reset");
+  if (reset) reset.disabled = bangsBusy || running;
+  const add = document.querySelector<HTMLButtonElement>("#bang-add");
+  if (add) add.disabled = bangsBusy;
+}
+
 function showToast(message: string, tone: ToastTone = "info"): void {
   const toast = document.querySelector<HTMLElement>("#toast");
   const text = document.querySelector<HTMLElement>("#toast-message");
@@ -643,6 +912,77 @@ async function loadCache(manual = false): Promise<void> {
   }
 }
 
+async function loadBangs(syncSelection = false): Promise<void> {
+  try {
+    const first = bangs === null;
+    bangs = await getBangs();
+    if (syncSelection || first) {
+      selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
+    }
+  } catch (error) {
+    showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
+  }
+  renderBangs();
+}
+
+async function handleApplyBangs(): Promise<void> {
+  if (bangsBusy) return;
+  bangsBusy = true;
+  renderBangs();
+  try {
+    bangs = await applyBangs([...selectedBangs]);
+    showToast(t("bangs.applied"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleResetBangs(): Promise<void> {
+  if (bangsBusy) return;
+  bangsBusy = true;
+  renderBangs();
+  try {
+    bangs = await resetBangs();
+    selectedBangs.clear();
+    showToast(t("bangs.removed"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleAddBang(): Promise<void> {
+  if (bangsBusy) return;
+  const short = document.querySelector<HTMLInputElement>("#bang-short");
+  const name = document.querySelector<HTMLInputElement>("#bang-name");
+  const url = document.querySelector<HTMLInputElement>("#bang-url");
+  if (!short || !name || !url) return;
+
+  const before = new Set((bangs?.bangs ?? []).map((bang) => bang.id));
+  bangsBusy = true;
+  renderBangs();
+  try {
+    bangs = await addBang(short.value, name.value, url.value);
+    for (const bang of bangs.bangs) {
+      if (!before.has(bang.id)) selectedBangs.add(bang.id);
+    }
+    short.value = "";
+    name.value = "";
+    url.value = "";
+    showToast(t("bangs.added"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.addError"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
 async function toggleTweak(id: string, enabled: boolean): Promise<void> {
   if (policyBusy !== null) return;
   policyBusy = id;
@@ -698,8 +1038,10 @@ async function handleResetAll(): Promise<void> {
     const outcome = await resetAll();
     policies = outcome.policies;
     iconStatus = await getIconStatus();
+    if (outcome.bangsCleared) selectedBangs.clear();
     renderTweaks();
     renderIconState();
+    await loadBangs(outcome.bangsCleared);
     showToast(t("reset.done"), "success");
   } catch (error) {
     showToast(interpolate(t("reset.error"), { error: errorMessage(error) }), "error");
@@ -739,20 +1081,6 @@ async function previewFile(file: File): Promise<void> {
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     pendingPreview = await previewIcon(file.name, bytesToBase64(bytes));
-  } catch (error) {
-    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
-  } finally {
-    iconBusy = null;
-    renderIconState();
-  }
-}
-
-async function handlePreset(): Promise<void> {
-  if (iconBusy) return;
-  iconBusy = "preview";
-  renderIconState();
-  try {
-    pendingPreview = await previewPresetIcon();
   } catch (error) {
     showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
   } finally {
@@ -857,9 +1185,6 @@ function bindEvents(): void {
   });
 
   document.querySelector<HTMLButtonElement>("#choose-icon")?.addEventListener("click", openIconPicker);
-  document.querySelector<HTMLButtonElement>("#preset-icon")?.addEventListener("click", () => {
-    void handlePreset();
-  });
   document.querySelector<HTMLButtonElement>("#apply-icon")?.addEventListener("click", () => {
     void handleApplyIcon();
   });
@@ -894,6 +1219,29 @@ function bindEvents(): void {
   });
   document.querySelector<HTMLButtonElement>("#reset-all")?.addEventListener("click", () => {
     void handleResetAll();
+  });
+
+  document.querySelector<HTMLButtonElement>("#bangs-apply")?.addEventListener("click", () => {
+    void handleApplyBangs();
+  });
+  document.querySelector<HTMLButtonElement>("#bangs-reset")?.addEventListener("click", () => {
+    void handleResetBangs();
+  });
+  document.querySelector<HTMLButtonElement>("#bang-add")?.addEventListener("click", () => {
+    void handleAddBang();
+  });
+  document.querySelector<HTMLInputElement>("#bangs-filter")?.addEventListener("input", (event) => {
+    bangFilter = (event.target as HTMLInputElement).value;
+    renderBangs();
+  });
+  document.querySelector<HTMLElement>("#bangs-list")?.addEventListener("change", (event) => {
+    const check = event.target as HTMLInputElement;
+    if (!check.classList.contains("bang-check")) return;
+    const id = check.dataset.bangId;
+    if (!id) return;
+    if (check.checked) selectedBangs.add(id);
+    else selectedBangs.delete(id);
+    renderBangs();
   });
 
   const drop = document.querySelector<HTMLElement>("#icon-drop");
@@ -941,6 +1289,7 @@ function bindEvents(): void {
     if (document.visibilityState === "visible") {
       void refreshChrome();
       void loadCache();
+      void loadBangs();
     }
   });
 }
@@ -955,11 +1304,12 @@ async function boot(): Promise<void> {
   applyLanguage();
   document.documentElement.classList.add("is-ready");
 
-  await Promise.all([refreshChrome(), loadIconState(), loadPolicies(), loadCache()]);
+  await Promise.all([refreshChrome(), loadIconState(), loadPolicies(), loadCache(), loadBangs()]);
   statusTimer = window.setInterval(() => {
     if (document.visibilityState === "visible") {
       void refreshChrome();
       void loadCache();
+      void loadBangs();
     }
   }, POLL_INTERVAL_MS);
 

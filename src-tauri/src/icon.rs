@@ -40,6 +40,12 @@ pub struct DockIcons {
 }
 
 fn config_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("CHROMIFY_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("Could not create config folder: {error}"))?;
+        return Ok(dir);
+    }
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     let dir = PathBuf::from(home).join(".config").join("chromify");
     fs::create_dir_all(&dir).map_err(|error| format!("Could not create config folder: {error}"))?;
@@ -243,19 +249,6 @@ pub fn preview_icon(file_name: String, data_base64: String) -> Result<IconPrevie
 }
 
 #[tauri::command]
-pub fn preview_preset_icon() -> Result<IconPreview, String> {
-    let preset = image::load_from_memory(include_bytes!("../../public/presets/chrome-minimal.png"))
-        .map_err(|error| format!("Could not read the preset: {error}"))?
-        .to_rgba8();
-    let rendered = render_squircle(&preset);
-    let url = save_preview(&rendered)?;
-    Ok(IconPreview {
-        data_url: url,
-        file_name: "chrome-minimal.png".to_string(),
-    })
-}
-
-#[tauri::command]
 pub fn icon_status() -> IconStatus {
     let applied = applied_path().ok().filter(|path| path.is_file());
     let current_icon = applied.as_deref().and_then(read_data_url).or_else(native_chrome_icon);
@@ -436,5 +429,40 @@ mod tests {
         assert_eq!(decoded.dimensions(), (ICON_SIZE, ICON_SIZE));
         assert_eq!(decoded.get_pixel(ICON_SIZE / 2, ICON_SIZE / 2)[3], 255);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Applies and restores the icon on the bundle named by CHROMIFY_CHROME_APP.
+    /// Run explicitly:
+    /// `CHROMIFY_CHROME_APP=/tmp/ChromifyIconTest.app \
+    ///  CHROMIFY_CONFIG_DIR=/tmp/chromify-icon-config \
+    ///  cargo test live_icon_roundtrip -- --ignored --nocapture`
+    #[test]
+    #[ignore = "changes the Finder icon of the bundle in CHROMIFY_CHROME_APP"]
+    fn live_icon_roundtrip() {
+        let app = chrome_app_path();
+        assert!(app.is_dir(), "CHROMIFY_CHROME_APP must point at a bundle");
+        let icns = app.join("Contents").join("Resources").join("app.icns");
+        assert!(icns.is_file(), "app.icns missing in the test bundle");
+        let before = fs::read(&icns).expect("read app.icns");
+
+        let rendered = render_squircle(&solid(512, 512, [10, 132, 255, 255]));
+        rendered.save(preview_path().expect("preview path")).expect("save preview");
+
+        let applied = apply_icon().expect("apply icon");
+        eprintln!("apply: custom_active={} can_restore={}", applied.custom_active, applied.can_restore);
+        assert!(applied.custom_active);
+        let resource = app.join("Icon\r");
+        eprintln!("apply: custom icon resource present={}", resource.is_file());
+        assert!(resource.is_file());
+
+        let after = fs::read(&icns).expect("re-read app.icns");
+        eprintln!("apply: app.icns unchanged={}", before == after);
+        assert_eq!(before, after, "the bundle's app.icns must stay untouched");
+
+        let restored = restore_icon().expect("restore icon");
+        eprintln!("restore: custom_active={} can_restore={}", restored.custom_active, restored.can_restore);
+        assert!(!restored.custom_active);
+        eprintln!("restore: custom icon resource removed={}", !resource.exists());
+        assert!(!resource.exists());
     }
 }

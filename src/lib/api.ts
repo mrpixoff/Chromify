@@ -47,6 +47,23 @@ export interface CacheStatus {
 export interface ResetOutcome {
   policies: PolicyStatus;
   iconRestored: boolean;
+  bangsCleared: boolean;
+}
+
+export interface BangState {
+  id: string;
+  keyword: string;
+  name: string;
+  url: string;
+  builtin: boolean;
+  selected: boolean;
+}
+
+export interface BangsStatus {
+  bangs: BangState[];
+  chromeRunning: boolean;
+  backupAvailable: boolean;
+  managedCount: number;
 }
 
 interface TauriInternals {
@@ -122,11 +139,6 @@ export async function previewIcon(fileName: string, dataBase64: string): Promise
   return invoke<IconPreview>("preview_icon", { fileName, dataBase64 });
 }
 
-export async function previewPresetIcon(): Promise<IconPreview> {
-  if (!isTauri()) throw new Error("Icons are available in the desktop app.");
-  return invoke<IconPreview>("preview_preset_icon");
-}
-
 export async function applyIcon(): Promise<IconStatus> {
   if (!isTauri()) throw new Error("Icons are available in the desktop app.");
   return invoke<IconStatus>("apply_icon");
@@ -162,4 +174,30 @@ export async function cleanCache(ids: string[]): Promise<CacheStatus> {
 export async function resetAll(): Promise<ResetOutcome> {
   if (!isTauri()) throw new Error("Reset is available in the desktop app.");
   return invoke<ResetOutcome>("reset_all");
+}
+
+export async function getBangs(): Promise<BangsStatus> {
+  if (!isTauri()) {
+    return { bangs: [], chromeRunning: false, backupAvailable: false, managedCount: 0 };
+  }
+  return invoke<BangsStatus>("bangs_status");
+}
+
+export async function addBang(
+  shortName: string,
+  name: string,
+  url: string,
+): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_add_custom", { shortName, name, url });
+}
+
+export async function applyBangs(ids: string[]): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_apply", { ids });
+}
+
+export async function resetBangs(): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_reset");
 }

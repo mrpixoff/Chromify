@@ -10,6 +10,7 @@ const DOMAIN: &str = "com.google.Chrome";
 enum PolicyValue {
     Bool(bool),
     Int(i64),
+    Str(&'static str),
 }
 
 impl PolicyValue {
@@ -17,6 +18,9 @@ impl PolicyValue {
         match self {
             PolicyValue::Bool(expected) => value.as_boolean() == Some(expected),
             PolicyValue::Int(expected) => value.as_signed_integer() == Some(expected),
+            PolicyValue::Str(expected) => {
+                value.as_string().map(|actual| actual == expected).unwrap_or(false)
+            }
         }
     }
 
@@ -24,6 +28,7 @@ impl PolicyValue {
         match self {
             PolicyValue::Bool(value) => Value::Boolean(value),
             PolicyValue::Int(value) => Value::Integer(value.into()),
+            PolicyValue::Str(value) => Value::String(value.to_string()),
         }
     }
 }
@@ -64,6 +69,16 @@ const TWEAKS: &[Tweak] = &[
         ],
     },
     Tweak {
+        id: "tabSearch",
+        category: "interface",
+        keys: &[("TabSearchEnabled", PolicyValue::Bool(false))],
+    },
+    Tweak {
+        id: "promotions",
+        category: "interface",
+        keys: &[("PromotionsEnabled", PolicyValue::Bool(false))],
+    },
+    Tweak {
         id: "backgroundMode",
         category: "privacy",
         keys: &[("BackgroundModeEnabled", PolicyValue::Bool(false))],
@@ -82,6 +97,58 @@ const TWEAKS: &[Tweak] = &[
         id: "keystone",
         category: "privacy",
         keys: &[("UpdateDefault", PolicyValue::Int(0))],
+    },
+    Tweak {
+        id: "httpsOnly",
+        category: "privacy",
+        keys: &[("HttpsOnlyMode", PolicyValue::Str("force_enabled"))],
+    },
+    Tweak {
+        id: "manifestV2",
+        category: "privacy",
+        keys: &[("ExtensionManifestV2Availability", PolicyValue::Int(2))],
+    },
+    // AI is opt-in, one feature at a time. We deliberately never set
+    // GenAiDefaultSettings: turning off a single item must not mute them all.
+    Tweak {
+        id: "aiMode",
+        category: "ai",
+        keys: &[("AIModeSettings", PolicyValue::Int(1))],
+    },
+    Tweak {
+        id: "gemini",
+        category: "ai",
+        keys: &[("GeminiSettings", PolicyValue::Int(1))],
+    },
+    Tweak {
+        id: "localModel",
+        category: "ai",
+        keys: &[("GenAILocalFoundationalModelSettings", PolicyValue::Int(1))],
+    },
+    Tweak {
+        id: "helpMeWrite",
+        category: "ai",
+        keys: &[("HelpMeWriteSettings", PolicyValue::Int(2))],
+    },
+    Tweak {
+        id: "historySearch",
+        category: "ai",
+        keys: &[("HistorySearchSettings", PolicyValue::Int(2))],
+    },
+    Tweak {
+        id: "tabCompare",
+        category: "ai",
+        keys: &[("TabCompareSettings", PolicyValue::Int(2))],
+    },
+    Tweak {
+        id: "createThemes",
+        category: "ai",
+        keys: &[("CreateThemesSettings", PolicyValue::Int(2))],
+    },
+    Tweak {
+        id: "devtoolsAi",
+        category: "ai",
+        keys: &[("DevToolsGenAiSettings", PolicyValue::Int(2))],
     },
 ];
 
@@ -387,5 +454,81 @@ mod tests {
     fn backup_path_lives_in_the_config_folder() {
         let path = backup_path().expect("backup path");
         assert!(path.to_string_lossy().ends_with(".config/chromify/backup.plist"));
+    }
+
+    #[test]
+    fn ai_card_has_the_eight_explicit_policies_only() {
+        let ai: Vec<&Tweak> = TWEAKS.iter().filter(|tweak| tweak.category == "ai").collect();
+        assert_eq!(ai.len(), 8);
+        for tweak in &ai {
+            assert_eq!(tweak.keys.len(), 1, "AI tweaks stay one policy each");
+        }
+        let keys: Vec<&str> = ai.iter().flat_map(|tweak| tweak.keys.iter().map(|(key, _)| *key)).collect();
+        assert!(!keys.contains(&"GenAiDefaultSettings"), "never set the blanket AI policy");
+        for expected in [
+            "AIModeSettings",
+            "GeminiSettings",
+            "GenAILocalFoundationalModelSettings",
+            "HelpMeWriteSettings",
+            "HistorySearchSettings",
+            "TabCompareSettings",
+            "CreateThemesSettings",
+            "DevToolsGenAiSettings",
+        ] {
+            assert!(keys.contains(&expected), "missing {expected}");
+        }
+    }
+
+    /// Live check against the real `com.google.Chrome` domain. Run explicitly
+    /// with `cargo test live_roundtrip_all_tweaks -- --ignored`. It writes every
+    /// tweak, verifies it reads back, then restores the backed-up baseline.
+    #[test]
+    #[ignore = "touches the real com.google.Chrome preferences domain"]
+    fn live_roundtrip_all_tweaks() {
+        let before = read_domain();
+        let baseline: Vec<(&'static str, Option<Value>)> =
+            known_keys().map(|key| (key, before.get(key).cloned())).collect();
+
+        ensure_backup().expect("policy backup");
+        for tweak in TWEAKS {
+            for (key, value) in tweak.keys {
+                write_value(key, &value.to_plist()).expect("write policy");
+            }
+        }
+
+        let applied = read_domain();
+        for tweak in TWEAKS {
+            assert!(tweak_enabled(&applied, tweak), "tweak {} did not apply", tweak.id);
+        }
+        eprintln!("applied {} tweaks", TWEAKS.len());
+
+        reset_policies().expect("reset policies");
+        let after = read_domain();
+        for (key, value) in baseline {
+            assert_eq!(after.get(key), value.as_ref(), "key {key} was not restored");
+        }
+        eprintln!("restored baseline for all tweaks");
+    }
+
+    /// Applies a small AI subset and leaves it in place so a test Chrome can
+    /// be checked at chrome://policy. Clean up with `live_reset_domain`.
+    #[test]
+    #[ignore = "writes AI policies to the real com.google.Chrome domain"]
+    fn live_apply_ai_subset() {
+        ensure_backup().expect("policy backup");
+        for id in ["aiMode", "gemini", "helpMeWrite"] {
+            let tweak = find_tweak(id).expect("tweak");
+            for (key, value) in tweak.keys {
+                write_value(key, &value.to_plist()).expect("write policy");
+            }
+        }
+        eprintln!("applied AI subset: AIModeSettings, GeminiSettings, HelpMeWriteSettings");
+    }
+
+    #[test]
+    #[ignore = "clears every known key in the real com.google.Chrome domain"]
+    fn live_reset_domain() {
+        reset_policies().expect("reset policies");
+        eprintln!("reset the real policy domain");
     }
 }
