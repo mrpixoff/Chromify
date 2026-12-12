@@ -8,6 +8,7 @@ import {
   getChromeStatus,
   getDockIcons,
   getIconStatus,
+  getSyncAgent,
   iconFallback,
   getPolicies,
   getSystemLocale,
@@ -15,9 +16,11 @@ import {
   previewIcon,
   resetAll,
   resetBangs,
+  restoreMissingBangs,
   restartChrome,
   restoreIcon,
   setPolicy,
+  setSyncAgent,
   type BangsStatus,
   type CacheStatus,
   type ChromeStatus,
@@ -55,7 +58,8 @@ const INTERFACE_TWEAKS: TweakMeta[] = [
   },
 ];
 
-const PRIVACY_TWEAKS: TweakMeta[] = [  {
+const PRIVACY_TWEAKS: TweakMeta[] = [
+  {
     id: "backgroundMode",
     title: "tweaks.backgroundMode",
     meta: "tweaks.backgroundModeMeta",
@@ -72,6 +76,12 @@ const PRIVACY_TWEAKS: TweakMeta[] = [  {
     title: "tweaks.httpsOnly",
     meta: "tweaks.httpsOnlyMeta",
     tip: "tweaks.httpsOnlyTip",
+  },
+  {
+    id: "syncPreferences",
+    title: "tweaks.syncPreferences",
+    meta: "tweaks.syncPreferencesMeta",
+    tip: "tweaks.syncPreferencesTip",
   },
 ];
 
@@ -134,6 +144,9 @@ let bangs: BangsStatus | null = null;
 let policyBusy: string | null = null;
 let cacheBusy = false;
 let bangsBusy = false;
+let restoreBusy = false;
+let syncAgentBusy = false;
+let syncAgentEnabled = false;
 let resetBusy = false;
 let selectedCache = new Set<string>(["cache", "serviceWorker"]);
 let iconFallbackVisible = false;
@@ -222,12 +235,12 @@ function formatBytes(bytes: number): string {
 
 function template(): string {
   return `
-    <header class="titlebar" data-tauri-drag-region>
-      <div class="titlebar__identity" data-tauri-drag-region>
+    <header class="titlebar" data-tauri-drag-region="deep">
+      <div class="titlebar__identity">
         <img class="app-icon" src="/public/chromify-icon.png" alt="" draggable="false" />
         <span class="app-name">Chromify</span>
         <span class="titlebar__separator" aria-hidden="true"></span>
-        <div class="chrome-indicator" id="header-status" data-state="checking" aria-live="polite">
+        <div class="chrome-indicator" id="header-status" data-state="checking" aria-live="polite" data-tauri-drag-region="false">
           <span class="chrome-indicator__dot" aria-hidden="true"></span>
           <span id="header-status-text" data-i18n="titlebar.checking"></span>
         </div>
@@ -421,6 +434,16 @@ function template(): string {
           <span id="bangs-profile"></span>
         </div>
 
+        <div class="restore-banner" id="restore-banner" hidden>
+          <div class="restore-banner__text">
+            <span class="restore-banner__title" id="restore-banner-text"></span>
+            <span class="restore-banner__hint" id="restore-banner-hint"></span>
+          </div>
+          <button class="button button--primary" id="restore-missing" type="button">
+            <span id="restore-missing-label" data-i18n="bangs.restoreAction"></span>
+          </button>
+        </div>
+
         <div class="bangs-toolbar">
           <input
             class="text-input"
@@ -480,6 +503,26 @@ function template(): string {
               <span id="bangs-apply-label" data-i18n="bangs.apply"></span>
             </button>
           </div>
+        </div>
+
+        <div class="setting-row bangs-agent-row">
+          <div class="setting-row__text">
+            <span class="setting-title-line">
+              <span class="setting-title" data-i18n="bangs.agent"></span>
+              ${hint("bangs.agentTip")}
+            </span>
+            <span class="setting-meta" data-i18n="bangs.agentMeta"></span>
+          </div>
+          <button
+            class="switch"
+            id="sync-agent-toggle"
+            type="button"
+            role="switch"
+            aria-checked="false"
+            data-i18n-aria="bangs.agent"
+          >
+            <span class="switch__knob" aria-hidden="true"></span>
+          </button>
         </div>
       </section>
 
@@ -805,6 +848,35 @@ function renderBangs(): void {
 
   if (count) count.textContent = interpolate(t("bangs.count"), { count: String(selectedBangs.size) });
 
+  const missing = bangs?.missingCount ?? 0;
+  const banner = document.querySelector<HTMLElement>("#restore-banner");
+  if (banner) {
+    banner.hidden = missing === 0;
+    if (missing > 0) {
+      const text = document.querySelector<HTMLElement>("#restore-banner-text");
+      const hint = document.querySelector<HTMLElement>("#restore-banner-hint");
+      if (text) text.textContent = interpolate(t("bangs.missing"), { count: String(missing) });
+      if (hint) hint.textContent = (bangs?.missingKeywords ?? []).join(" · ");
+    }
+  }
+  const restoreButton = document.querySelector<HTMLButtonElement>("#restore-missing");
+  if (restoreButton) {
+    restoreButton.disabled = restoreBusy || bangsBusy;
+    restoreButton.classList.toggle("is-busy", restoreBusy);
+  }
+  const restoreLabel = document.querySelector<HTMLElement>("#restore-missing-label");
+  if (restoreLabel) {
+    restoreLabel.textContent = restoreBusy ? t("bangs.restoring") : t("bangs.restoreAction");
+  }
+
+  const agentToggle = document.querySelector<HTMLButtonElement>("#sync-agent-toggle");
+  if (agentToggle) {
+    agentToggle.classList.toggle("is-on", syncAgentEnabled);
+    agentToggle.setAttribute("aria-checked", String(syncAgentEnabled));
+    agentToggle.disabled = syncAgentBusy;
+    agentToggle.classList.toggle("is-busy", syncAgentBusy);
+  }
+
   const profile = document.querySelector<HTMLElement>("#bangs-profile");
   if (profile) {
     profile.textContent =
@@ -901,8 +973,16 @@ async function loadCache(manual = false): Promise<void> {
   }
 }
 
-async function loadBangs(syncSelection = false): Promise<void> {
+async function loadSyncAgent(): Promise<void> {
   try {
+    syncAgentEnabled = await getSyncAgent();
+  } catch {
+    syncAgentEnabled = false;
+  }
+  renderBangs();
+}
+
+async function loadBangs(syncSelection = false): Promise<void> {  try {
     const first = bangs === null;
     bangs = await getBangs();
     if (syncSelection || first) {
@@ -941,6 +1021,40 @@ async function handleResetBangs(): Promise<void> {
     showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
   } finally {
     bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleRestoreMissing(): Promise<void> {
+  if (restoreBusy || bangsBusy) return;
+  restoreBusy = true;
+  renderBangs();
+  try {
+    const restored = bangs?.missingCount ?? 0;
+    bangs = await restoreMissingBangs();
+    selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
+    showToast(interpolate(t("bangs.restored"), { count: String(restored) }), "success");
+    await refreshChrome();
+  } catch (error) {
+    showToast(interpolate(t("bangs.restoreError"), { error: errorMessage(error) }), "error");
+  } finally {
+    restoreBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleToggleSyncAgent(): Promise<void> {
+  if (syncAgentBusy) return;
+  syncAgentBusy = true;
+  const next = !syncAgentEnabled;
+  renderBangs();
+  try {
+    syncAgentEnabled = await setSyncAgent(next);
+    showToast(t(next ? "bangs.agentOn" : "bangs.agentOff"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.agentError"), { error: errorMessage(error) }), "error");
+  } finally {
+    syncAgentBusy = false;
     renderBangs();
   }
 }
@@ -1028,6 +1142,7 @@ async function handleResetAll(): Promise<void> {
     policies = outcome.policies;
     iconStatus = await getIconStatus();
     if (outcome.bangsCleared) selectedBangs.clear();
+    if (outcome.agentRemoved) syncAgentEnabled = false;
     renderTweaks();
     renderIconState();
     await loadBangs(outcome.bangsCleared);
@@ -1233,6 +1348,12 @@ function bindEvents(): void {
   document.querySelector<HTMLButtonElement>("#bangs-reset")?.addEventListener("click", () => {
     void handleResetBangs();
   });
+  document.querySelector<HTMLButtonElement>("#restore-missing")?.addEventListener("click", () => {
+    void handleRestoreMissing();
+  });
+  document.querySelector<HTMLButtonElement>("#sync-agent-toggle")?.addEventListener("click", () => {
+    void handleToggleSyncAgent();
+  });
   document.querySelector<HTMLButtonElement>("#bang-add")?.addEventListener("click", () => {
     void handleAddBang();
   });
@@ -1310,7 +1431,14 @@ async function boot(): Promise<void> {
   applyLanguage();
   document.documentElement.classList.add("is-ready");
 
-  await Promise.all([refreshChrome(), loadIconState(), loadPolicies(), loadCache(), loadBangs()]);
+  await Promise.all([
+    refreshChrome(),
+    loadIconState(),
+    loadPolicies(),
+    loadCache(),
+    loadBangs(),
+    loadSyncAgent(),
+  ]);
   statusTimer = window.setInterval(() => {
     if (document.visibilityState === "visible") {
       void refreshChrome();

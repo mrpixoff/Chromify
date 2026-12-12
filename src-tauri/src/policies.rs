@@ -11,6 +11,7 @@ enum PolicyValue {
     Bool(bool),
     Int(i64),
     Str(&'static str),
+    StrList(&'static [&'static str]),
 }
 
 impl PolicyValue {
@@ -21,6 +22,16 @@ impl PolicyValue {
             PolicyValue::Str(expected) => {
                 value.as_string().map(|actual| actual == expected).unwrap_or(false)
             }
+            PolicyValue::StrList(expected) => {
+                let Some(array) = value.as_array() else {
+                    return false;
+                };
+                array.len() == expected.len()
+                    && array
+                        .iter()
+                        .zip(expected.iter())
+                        .all(|(actual, wanted)| actual.as_string() == Some(*wanted))
+            }
         }
     }
 
@@ -29,6 +40,9 @@ impl PolicyValue {
             PolicyValue::Bool(value) => Value::Boolean(value),
             PolicyValue::Int(value) => Value::Integer(value.into()),
             PolicyValue::Str(value) => Value::String(value.to_string()),
+            PolicyValue::StrList(values) => {
+                Value::Array(values.iter().map(|value| Value::String(value.to_string())).collect())
+            }
         }
     }
 }
@@ -69,6 +83,16 @@ const TWEAKS: &[Tweak] = &[
         id: "httpsOnly",
         category: "privacy",
         keys: &[("HttpsOnlyMode", PolicyValue::Str("force_enabled"))],
+    },
+    // Sync can overwrite locally changed preferences. This disables only the
+    // Preferences data type; SyncDisabled itself is never touched.
+    Tweak {
+        id: "syncPreferences",
+        category: "privacy",
+        keys: &[(
+            "SyncTypesListDisabled",
+            PolicyValue::StrList(&["preferences"]),
+        )],
     },
     // AI is opt-in, one feature at a time. We deliberately never set
     // GenAiDefaultSettings: turning off a single item must not mute them all.
@@ -130,10 +154,7 @@ pub struct PolicyStatus {
 }
 
 fn config_dir() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let dir = PathBuf::from(home).join(".config").join("chromify");
-    fs::create_dir_all(&dir).map_err(|error| format!("Could not create config folder: {error}"))?;
-    Ok(dir)
+    crate::state::config_dir()
 }
 
 fn backup_path() -> Result<PathBuf, String> {
@@ -153,6 +174,21 @@ fn tweak_enabled(dict: &Dictionary, tweak: &Tweak) -> bool {
         .keys
         .iter()
         .all(|(key, expected)| dict.get(key).is_some_and(|value| expected.matches(value)))
+}
+
+fn enabled_ids() -> Vec<String> {
+    let dict = read_domain();
+    TWEAKS
+        .iter()
+        .filter(|tweak| tweak_enabled(&dict, tweak))
+        .map(|tweak| tweak.id.to_string())
+        .collect()
+}
+
+fn persist_snapshot() {
+    if let Ok(config) = config_dir() {
+        let _ = crate::state::update_policies(&config, enabled_ids());
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +243,17 @@ fn write_value(key: &str, value: &Value) -> Result<(), String> {
         }
         Value::String(text) => {
             command.arg("-string").arg(text);
+        }
+        Value::Array(items) => {
+            command.arg("-array");
+            for item in items {
+                match item.as_string() {
+                    Some(text) => {
+                        command.arg(text);
+                    }
+                    None => return Err("Unsupported list item type.".to_string()),
+                }
+            }
         }
         _ => return Err("Unsupported preference value type.".to_string()),
     }
@@ -289,6 +336,7 @@ pub fn set_policy(id: String, enabled: bool) -> Result<PolicyStatus, String> {
         }
     }
 
+    persist_snapshot();
     Ok(policies_status())
 }
 
@@ -308,6 +356,7 @@ pub fn reset_policies() -> Result<PolicyStatus, String> {
         }
     }
 
+    persist_snapshot();
     Ok(policies_status())
 }
 
@@ -356,6 +405,29 @@ mod tests {
         revert_tweak(&mut working, find_tweak("backgroundMode").unwrap());
         assert!(!working.contains_key("BackgroundModeEnabled"));
         assert_eq!(working.get("SomeOtherKey").unwrap().as_string(), Some("keep"));
+    }
+
+    #[test]
+    fn sync_preferences_is_a_list_and_never_touches_sync_disabled() {
+        let tweak = find_tweak("syncPreferences").expect("sync tweak");
+        let mut dict = Dictionary::new();
+        apply_tweak(&mut dict, tweak);
+
+        assert!(tweak_enabled(&dict, tweak));
+        let list = dict
+            .get("SyncTypesListDisabled")
+            .and_then(Value::as_array)
+            .expect("array value");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].as_string(), Some("preferences"));
+        assert!(!dict.contains_key("SyncDisabled"));
+
+        // A different list must not count as enabled.
+        dict.insert(
+            "SyncTypesListDisabled".to_string(),
+            Value::Array(vec![Value::String("bookmarks".into())]),
+        );
+        assert!(!tweak_enabled(&dict, tweak));
     }
 
     #[test]

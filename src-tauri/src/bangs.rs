@@ -1,11 +1,12 @@
 use crate::profile;
+use crate::state::{self, SnapshotBang};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Built-in omnibox keywords. Each one is a real Chrome custom search engine:
 /// typing the keyword, then Tab (or Space), searches with that site.
@@ -95,6 +96,15 @@ pub struct BangsStatus {
     pub backup_available: bool,
     pub managed_count: usize,
     pub profile_name: String,
+    pub missing_count: usize,
+    pub missing_keywords: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreOutcome {
+    pub restored: usize,
+    pub relaunched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -163,16 +173,7 @@ fn chrome_root() -> Result<PathBuf, String> {
 }
 
 fn config_dir() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("CHROMIFY_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        fs::create_dir_all(&dir)
-            .map_err(|error| format!("Could not create config folder: {error}"))?;
-        return Ok(dir);
-    }
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let dir = PathBuf::from(home).join(".config").join("chromify");
-    fs::create_dir_all(&dir).map_err(|error| format!("Could not create config folder: {error}"))?;
-    Ok(dir)
+    state::config_dir()
 }
 
 fn isolated() -> bool {
@@ -237,6 +238,50 @@ fn read_keywords(db: &Path) -> Result<Vec<KeywordRow>, String> {
         .map_err(|error| format!("Could not read Chrome keywords: {error}"))
 }
 
+/// Reads the database through a throwaway copy so it never locks or observes
+/// Chrome's live writes. The `-wal`/`-shm` sidecars are copied too.
+fn read_keywords_copy(db: &Path) -> Result<Vec<KeywordRow>, String> {
+    if !db.is_file() {
+        return Ok(Vec::new());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "chromify-webdata-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).map_err(|error| format!("Could not create a temp folder: {error}"))?;
+    let copy = dir.join("Web Data");
+    let result = fs::copy(db, &copy)
+        .map_err(|error| format!("Could not copy Chrome's Web Data: {error}"))
+        .and_then(|_| {
+            for suffix in ["-wal", "-shm"] {
+                let source = db.with_file_name(format!("Web Data{suffix}"));
+                if source.is_file() {
+                    let _ = fs::copy(source, copy.with_file_name(format!("Web Data{suffix}")));
+                }
+            }
+            read_keywords(&copy)
+        });
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+fn missing_at(root: &Path, config: &Path) -> Vec<SnapshotBang> {
+    let snapshot = state::load(config);
+    if snapshot.bangs.is_empty() {
+        return Vec::new();
+    }
+    let existing = read_keywords_copy(&web_data_path(root)).unwrap_or_default();
+    snapshot
+        .bangs
+        .into_iter()
+        .filter(|bang| !existing.iter().any(|row| row.keyword == bang.keyword))
+        .collect()
+}
+
 fn load_managed(config: &Path) -> Managed {
     let path = config.join(MANAGED_FILE);
     fs::read_to_string(path)
@@ -288,9 +333,10 @@ fn ensure_backup(root: &Path, config: &Path) -> Result<(), String> {
 fn status_at(root: &Path, config: &Path) -> BangsStatus {
     let active = profile::active_profile(root);
     let db = web_data_path(root);
-    let existing = read_keywords(&db).unwrap_or_default();
+    let existing = read_keywords_copy(&db).unwrap_or_default();
     let existing_keywords: Vec<&str> = existing.iter().map(|row| row.keyword.as_str()).collect();
     let managed = load_managed(config);
+    let missing = missing_at(root, config);
 
     let mut bangs: Vec<BangState> = BUILTINS
         .iter()
@@ -321,6 +367,8 @@ fn status_at(root: &Path, config: &Path) -> BangsStatus {
         backup_available: backup_available(config),
         managed_count: managed.rows.len(),
         profile_name: active.name,
+        missing_keywords: missing.iter().map(|bang| bang.keyword.clone()).collect(),
+        missing_count: missing.len(),
     }
 }
 
@@ -347,22 +395,26 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
     let mut managed = load_managed(config);
     let stamp = now_filetime();
 
-    let desired: Vec<(String, String, String)> = ids
+    let desired: Vec<(String, String, String, String)> = ids
         .iter()
-        .filter_map(|id| resolve(id, &custom))
+        .filter_map(|id| {
+            resolve(id, &custom).map(|(keyword, name, url)| {
+                (id.clone(), keyword, name, url)
+            })
+        })
         .collect();
 
     // Keywords that did not exist before are the only rows we may adopt into
     // the managed manifest; pre-existing user rows stay untouched.
     let newly_inserted: Vec<String> = desired
         .iter()
-        .map(|(keyword, _, _)| keyword.clone())
+        .map(|(_, keyword, _, _)| keyword.clone())
         .filter(|keyword| !existing.iter().any(|row| &row.keyword == keyword))
         .collect();
 
     let mut statements = String::from("BEGIN;\n");
 
-    for (keyword, name, url) in &desired {
+    for (_, keyword, name, url) in &desired {
         if let Some(row) = existing.iter().find(|row| &row.keyword == keyword) {
             // Only refresh rows Chromify already owns. A keyword the user made
             // by hand is left exactly as it is.
@@ -393,7 +445,7 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
 
     // Drop Chromify rows that are no longer selected.
     managed.rows.retain(|entry| {
-        let keep = desired.iter().any(|(keyword, _, _)| *keyword == entry.keyword);
+        let keep = desired.iter().any(|(_, keyword, _, _)| *keyword == entry.keyword);
         if !keep {
             statements.push_str(&format!(
                 "DELETE FROM keywords WHERE id={} AND originating_url={};\n",
@@ -423,6 +475,18 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
     managed.rows.retain(|entry| after.iter().any(|row| row.id == entry.id));
     save_managed(config, &managed)?;
 
+    let snapshot = desired
+        .iter()
+        .map(|(id, keyword, name, url)| SnapshotBang {
+            id: id.clone(),
+            keyword: keyword.clone(),
+            name: name.clone(),
+            url: url.clone(),
+            builtin: BUILTINS.iter().any(|item| item.id == id),
+        })
+        .collect();
+    let _ = state::update_bangs(config, snapshot);
+
     Ok(status_at(root, config))
 }
 
@@ -447,6 +511,8 @@ fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
         run_sql(&db, &statements)?;
     }
     save_managed(config, &Managed::default())?;
+    let _ = state::update_bangs(config, Vec::new());
+    let _ = state::clear_sync_state(config);
     Ok(status_at(root, config))
 }
 
@@ -518,6 +584,113 @@ pub fn bangs_apply(ids: Vec<String>) -> Result<BangsStatus, String> {
 #[tauri::command]
 pub fn bangs_reset() -> Result<BangsStatus, String> {
     reset_at(&chrome_root()?, &config_dir()?)
+}
+
+/// Inserts the snapshot bangs that are missing from Chrome's database. Runs
+/// only after Chrome is closed, so it writes to the real Web Data directly.
+fn restore_rows_at(root: &Path, config: &Path, missing: &[SnapshotBang]) -> Result<usize, String> {
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let db = web_data_path(root);
+    if !db.is_file() {
+        return Err("Chrome's Web Data database was not found.".to_string());
+    }
+    ensure_backup(root, config)?;
+    let existing = read_keywords(&db)?;
+    let mut managed = load_managed(config);
+    let stamp = now_filetime();
+
+    let mut statements = String::from("BEGIN;\n");
+    let mut inserted = Vec::new();
+    for bang in missing {
+        if existing.iter().any(|row| row.keyword == bang.keyword) {
+            continue;
+        }
+        statements.push_str(&format!(
+            "INSERT INTO keywords (short_name, keyword, favicon_url, url, originating_url, safe_for_autoreplace, created_by_policy, is_active, last_modified, date_created, sync_guid) VALUES ({}, {}, '', {}, {}, 0, 0, 1, {}, {}, {});\n",
+            sql_text(&bang.name),
+            sql_text(&bang.keyword),
+            sql_text(&bang.url),
+            sql_text(ORIGIN_URL),
+            stamp,
+            stamp,
+            sql_text(&new_sync_guid())
+        ));
+        inserted.push(bang.keyword.clone());
+    }
+    statements.push_str("COMMIT;\n");
+    run_sql(&db, &statements)?;
+
+    let after = read_keywords(&db)?;
+    managed.rows.retain(|entry| after.iter().any(|row| row.id == entry.id));
+    for keyword in &inserted {
+        if let Some(row) = after.iter().find(|row| &row.keyword == keyword) {
+            managed.rows.retain(|entry| entry.keyword != *keyword);
+            managed.rows.push(ManagedRow {
+                id: row.id,
+                keyword: keyword.clone(),
+            });
+        }
+    }
+    save_managed(config, &managed)?;
+    Ok(inserted.len())
+}
+
+/// Quits Chrome if needed, waits without ever sending SIGKILL, then restores
+/// the missing bangs and reopens Chrome when it was running before.
+fn restore_missing_with_timeout<FR, FQ, FO>(
+    root: &Path,
+    config: &Path,
+    timeout: Duration,
+    is_running: FR,
+    quit: FQ,
+    open: FO,
+) -> Result<RestoreOutcome, String>
+where
+    FR: Fn() -> bool,
+    FQ: Fn(),
+    FO: Fn() -> Result<(), String>,
+{
+    let was_running = is_running();
+    if was_running {
+        quit();
+        crate::chrome::wait_until_closed(timeout, &is_running)?;
+    }
+
+    let missing = missing_at(root, config);
+    let restored = restore_rows_at(root, config, &missing)?;
+    let _ = state::clear_sync_state(config);
+
+    if was_running {
+        open()?;
+    }
+    Ok(RestoreOutcome {
+        restored,
+        relaunched: was_running,
+    })
+}
+
+pub fn restore_missing() -> Result<RestoreOutcome, String> {
+    restore_missing_with_timeout(
+        &chrome_root()?,
+        &config_dir()?,
+        Duration::from_secs(10),
+        crate::chrome::is_running,
+        crate::chrome::quit,
+        crate::chrome::open,
+    )
+}
+
+#[tauri::command]
+pub fn bangs_restore_missing() -> Result<BangsStatus, String> {
+    restore_missing()?;
+    Ok(status_at(&chrome_root()?, &config_dir()?))
+}
+
+/// Missing snapshot bangs, read through a temporary copy of `Web Data`.
+pub fn missing_bangs() -> Result<Vec<SnapshotBang>, String> {
+    Ok(missing_at(&chrome_root()?, &config_dir()?))
 }
 
 #[cfg(test)]
@@ -704,6 +877,65 @@ mod tests {
         let status = status_at(&root, &config);
         let yt = status.bangs.iter().find(|bang| bang.id == "yt").unwrap();
         assert!(yt.selected);
+    }
+
+    #[test]
+    fn missing_bangs_are_detected_and_restored_on_a_copy() {
+        let (root, config) = temp_dirs("restore");
+        apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
+
+        run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!yt';").unwrap();
+        let missing = missing_at(&root, &config);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].keyword, "!yt");
+
+        let outcome = restore_missing_with_timeout(
+            &root,
+            &config,
+            Duration::from_millis(200),
+            || false,
+            || {},
+            || Ok(()),
+        )
+        .expect("restore");
+        assert_eq!(outcome.restored, 1);
+        assert!(!outcome.relaunched);
+
+        let after = keywords(&root);
+        assert!(after.contains(&"!yt".to_string()));
+        assert!(after.contains(&"!gh".to_string()));
+        assert!(missing_at(&root, &config).is_empty());
+    }
+
+    #[test]
+    fn restore_is_cancelled_when_chrome_does_not_quit() {
+        let (root, config) = temp_dirs("restore-timeout");
+        apply_at(&root, &config, &["yt".to_string()]).unwrap();
+        run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!yt';").unwrap();
+
+        let before = keywords(&root);
+        let result = restore_missing_with_timeout(
+            &root,
+            &config,
+            Duration::from_millis(150),
+            || true,
+            || {},
+            || Ok(()),
+        );
+        assert!(result.is_err(), "restore must stop after the timeout");
+        assert_eq!(keywords(&root), before, "the database must be untouched");
+        assert!(!before.contains(&"!yt".to_string()));
+    }
+
+    #[test]
+    fn status_reports_missing_count_from_the_snapshot() {
+        let (root, config) = temp_dirs("missing-status");
+        apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
+        run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!gh';").unwrap();
+
+        let status = status_at(&root, &config);
+        assert_eq!(status.missing_count, 1);
+        assert_eq!(status.missing_keywords, vec!["!gh".to_string()]);
     }
 
     /// Leaves `!yt` in the copy so it can be inspected in

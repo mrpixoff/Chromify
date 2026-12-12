@@ -108,6 +108,46 @@ fn chrome_is_running() -> bool {
     process_list_has_chrome(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Public wrapper used by the snapshot restore flow and the background check.
+pub fn is_running() -> bool {
+    chrome_is_running()
+}
+
+/// Asks Chrome to quit gracefully. Never escalates to SIGKILL.
+pub fn quit() {
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", "tell application \"Google Chrome\" to quit"])
+        .status();
+}
+
+/// Waits for the main Chrome process to exit, polling the injected predicate.
+pub fn wait_until_closed<F>(timeout: Duration, is_running: &F) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+    }
+    if is_running() {
+        Err("Google Chrome did not close in time. Quit it manually and try again.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn open() -> Result<(), String> {
+    let status = Command::new("open")
+        .args(["-a", "Google Chrome"])
+        .status()
+        .map_err(|error| format!("could not open Google Chrome: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("macOS could not launch Google Chrome. Is it installed?".to_string())
+    }
+}
+
 /// Matches only the main browser process, never helpers such as
 /// "Google Chrome Helper (Renderer)".
 fn process_list_has_chrome(processes: &str) -> bool {
@@ -181,5 +221,16 @@ mod tests {
 
         assert_eq!(json["running"], true);
         assert_eq!(json["version"], "140.0.0.0");
+    }
+
+    #[test]
+    fn wait_until_closed_returns_once_chrome_is_gone() {
+        assert!(wait_until_closed(Duration::from_millis(200), &|| false).is_ok());
+    }
+
+    #[test]
+    fn wait_until_closed_times_out_and_reports_the_failure() {
+        let error = wait_until_closed(Duration::from_millis(150), &|| true).unwrap_err();
+        assert!(error.contains("did not close in time"));
     }
 }

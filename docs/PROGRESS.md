@@ -383,3 +383,43 @@ Chrome 158 stable перестал принимать `--load-extension` («--lo
 
 - В интерфейсе остаются только Google Lens и промо из категории «Интерфейс»; остальные политики интерфейса Chrome 158 не поддерживает с заметным эффектом.
 - Ограничение App Management для иконки реального Chrome и ad-hoc подпись сборки сохраняются с этапа 5.
+
+## Этап 7 — перетаскивание окна, снимок бэнгов и восстановление
+
+### Решение
+
+Шапка окна стала drag-зоной (`data-tauri-drag-region="deep"`), при этом кнопки, статус Chrome и переключатель `EN | RU` явно исключены. Выбранные бэнги и включённые политики теперь сохраняются в `~/.config/chromify/profile-state.json`; любая сверка с `Web Data` идёт по временной копии с `-wal`/`-shm`, поэтому безопасна при открытом Chrome.
+
+Добавлены два независимых сценария:
+
+- восстановление в один клик — при открытии карточка показывает число пропавших бэнгов, кнопка мягко закрывает Chrome (`osascript`), ждёт до 10 секунд без `SIGKILL`, восстанавливает только пропавшие строки и запускает Chrome обратно, если он был открыт;
+- опциональная фоновая проверка — LaunchAgent `com.chromify.sync-check` с `StartInterval = 21600` запускает `/Applications/Chromify.app/Contents/MacOS/chromify --check-sync`, не открывает окно, отправляет максимум одно уведомление на одинаковый набор пропавших ключей и выходит.
+
+### Сделано
+
+- `src-tauri/src/state.rs`: `SnapshotBang`/`Snapshot`/`SyncState`, пути в `~/.config/chromify`, загрузка/сохранение/раздельное обновление бэнгов и политик, очистка sync-состояния, сортированный fingerprint и антиспам `should_notify`; три unit-теста.
+- `src-tauri/src/sync_agent.rs`: генерация plist (`Label`, `ProgramArguments`, `StartInterval`, `RunAtLoad=false`, `KeepAlive=false`), установка/выгрузка через `launchctl bootstrap`/`bootout`, уведомление macOS с EN/RU текстом по системной локали, `check_sync` и команды `sync_agent_status`/`set_sync_agent`; тесты plist и антиспама.
+- `src-tauri/src/bangs.rs`: чтение `Web Data` через временную копию, `missing_at`/`missing_bangs`, поля `missingCount`/`missingKeywords` в статусе, восстановление пропавших строк `restore_rows_at`, сценарий `restore_missing_with_timeout` с инъекцией `is_running`/`quit`/`open`, команда `bangs_restore_missing`, запись снимка при apply и очистка при reset; тесты восстановления на копии, отмены по таймауту и подсчёта пропавших.
+- `src-tauri/src/chrome.rs`: публичные `is_running`, `quit`, `open`, `wait_until_closed`; тесты успешного ожидания и таймаута.
+- `src-tauri/src/policies.rs`: `PolicyValue::StrList`, запись массива через `defaults write -array`, твик `syncPreferences` (`SyncTypesListDisabled = ["preferences"]`, `SyncDisabled` не трогается), `enabled_ids` и сохранение снимка политик; тест списка.
+- `src-tauri/src/lib.rs`: модули `state`/`sync_agent`, команды восстановления и агента, удаление агента в `reset_all`, CLI-ветка `check_sync_cli`.
+- `src-tauri/src/main.rs`: `--check-sync` завершает работу до создания окна.
+- `src-tauri/capabilities/default.json`: `core:window:allow-start-dragging`.
+- `src/main.ts`, `src/lib/api.ts`, `src/i18n/dictionaries.ts`, `src/styles.css`: drag-шапка, баннер пропавших бэнгов, кнопка восстановления, тумблер фоновой проверки с подсказкой `?`, твик `syncPreferences`, EN/RU строки и стили.
+- README (EN + RU) и этот журнал обновлены; релиз пересобран.
+
+### Проверки
+
+- `npm test` — **15 passed, 0 failed**.
+- `cargo test` — **47 passed, 0 failed, 11 ignored**.
+- `npx tauri build` → `Chromify.app` (4,55 MiB) и `Chromify_0.1.0_aarch64.dmg` (2,73 MiB); сборка подписана ad hoc.
+- `/Applications/Chromify.app` обновлён, DMG скопирован в `Chromify-macOS-AppleSilicon.dmg`.
+- `chromify --check-sync` с пустой временной конфигурацией завершился с кодом `0` без окна.
+- DMG SHA-256 — `2c95fe56ddbe98f62f68fc3c1e4c7649dbc08964f4b67c7760d914efb9439796`.
+
+### Известные ограничения этапа
+
+- LaunchAgent запускает приложение по фиксированному пути `/Applications/Chromify.app/Contents/MacOS/chromify`; при переносе приложения тумблер нужно включить заново. Для тестов путь переопределяется `CHROMIFY_AGENT_PROGRAM`.
+- Уведомление подавляется только для того же набора ключей; при новом наборе пропавших бэнгов оно придёт снова.
+- Восстановление пишет в реальную `Web Data`, поэтому требует закрытого Chrome; при таймауте закрытия база не меняется.
+- Ограничение App Management для иконки реального Chrome и ad-hoc подпись сборки сохраняются с этапа 5.

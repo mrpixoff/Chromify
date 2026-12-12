@@ -5,6 +5,8 @@ mod icon;
 mod locale;
 mod policies;
 mod profile;
+mod state;
+mod sync_agent;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,10 +14,12 @@ struct ResetOutcome {
     policies: policies::PolicyStatus,
     icon_restored: bool,
     bangs_cleared: bool,
+    agent_removed: bool,
 }
 
 #[tauri::command]
 fn reset_all() -> Result<ResetOutcome, String> {
+    let agent_removed = sync_agent::remove().is_ok();
     let policies = policies::reset_policies()?;
     // Restoring the icon and clearing bangs are best-effort: a missing Chrome
     // or profile must not block clearing policies.
@@ -25,7 +29,18 @@ fn reset_all() -> Result<ResetOutcome, String> {
         policies,
         icon_restored,
         bangs_cleared,
+        agent_removed,
     })
+}
+
+/// Entry point for the LaunchAgent: no Tauri window, compare once, notify at
+/// most once per discrepancy, then exit.
+pub fn check_sync_cli() {
+    match sync_agent::check_sync() {
+        Ok(count) if count > 0 => eprintln!("Chromify: {count} missing !bangs"),
+        Ok(_) => {}
+        Err(error) => eprintln!("Chromify sync check failed: {error}"),
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -50,6 +65,9 @@ pub fn run() {
             bangs::bangs_add_custom,
             bangs::bangs_apply,
             bangs::bangs_reset,
+            bangs::bangs_restore_missing,
+            sync_agent::sync_agent_status,
+            sync_agent::set_sync_agent,
             reset_all,
             locale::system_locale,
         ])

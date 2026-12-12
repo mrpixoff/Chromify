@@ -54,6 +54,7 @@ export interface ResetOutcome {
   policies: PolicyStatus;
   iconRestored: boolean;
   bangsCleared: boolean;
+  agentRemoved: boolean;
 }
 
 export interface BangState {
@@ -71,6 +72,8 @@ export interface BangsStatus {
   backupAvailable: boolean;
   managedCount: number;
   profileName: string;
+  missingCount: number;
+  missingKeywords: string[];
 }
 
 interface TauriInternals {
@@ -196,6 +199,8 @@ export async function getBangs(): Promise<BangsStatus> {
       backupAvailable: false,
       managedCount: 0,
       profileName: "",
+      missingCount: 0,
+      missingKeywords: [],
     };
   }
   return invoke<BangsStatus>("bangs_status");
@@ -218,4 +223,19 @@ export async function applyBangs(ids: string[]): Promise<BangsStatus> {
 export async function resetBangs(): Promise<BangsStatus> {
   if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
   return invoke<BangsStatus>("bangs_reset");
+}
+
+export async function restoreMissingBangs(): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_restore_missing");
+}
+
+export async function getSyncAgent(): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>("sync_agent_status");
+}
+
+export async function setSyncAgent(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) throw new Error("The background check is available in the desktop app.");
+  return invoke<boolean>("set_sync_agent", { enabled });
 }

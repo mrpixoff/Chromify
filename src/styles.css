@@ -248,6 +248,48 @@ button:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.restore-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 14px 0;
+  padding: 9px 11px;
+  background: rgba(255, 159, 10, 0.1);
+  border: 0.5px solid rgba(255, 159, 10, 0.34);
+  border-radius: 9px;
+}
+
+.restore-banner[hidden] {
+  display: none;
+}
+
+.restore-banner__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.restore-banner__title {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.restore-banner__hint {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.bangs-agent-row {
+  margin: 0 14px;
+  border-top: 0.5px solid var(--separator);
+}
+
 .group-title-line {
   display: flex;
   align-items: center;
