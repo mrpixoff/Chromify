@@ -48,24 +48,6 @@ interface TweakMeta {
 const INTERFACE_TWEAKS: TweakMeta[] = [
   { id: "lens", title: "tweaks.lens", meta: "tweaks.lensMeta", tip: "tweaks.lensTip" },
   {
-    id: "sideSearch",
-    title: "tweaks.sideSearch",
-    meta: "tweaks.sideSearchMeta",
-    tip: "tweaks.sideSearchTip",
-  },
-  {
-    id: "ntpCards",
-    title: "tweaks.ntpCards",
-    meta: "tweaks.ntpCardsMeta",
-    tip: "tweaks.ntpCardsTip",
-  },
-  {
-    id: "tabSearch",
-    title: "tweaks.tabSearch",
-    meta: "tweaks.tabSearchMeta",
-    tip: "tweaks.tabSearchTip",
-  },
-  {
     id: "promotions",
     title: "tweaks.promotions",
     meta: "tweaks.promotionsMeta",
@@ -518,6 +500,9 @@ function template(): string {
               <span id="reset-label" data-i18n="reset.action"></span>
             </button>
           </div>
+        </div>
+        <div class="group-footer">
+          <span class="group-note" data-i18n="reset.managedNote"></span>
         </div>
       </section>
     </main>

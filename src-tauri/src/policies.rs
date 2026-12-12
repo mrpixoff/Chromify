@@ -51,21 +51,6 @@ const TWEAKS: &[Tweak] = &[
         ],
     },
     Tweak {
-        id: "sideSearch",
-        category: "interface",
-        keys: &[("SideSearchEnabled", PolicyValue::Bool(false))],
-    },
-    Tweak {
-        id: "ntpCards",
-        category: "interface",
-        keys: &[("NTPCardsVisible", PolicyValue::Bool(false))],
-    },
-    Tweak {
-        id: "tabSearch",
-        category: "interface",
-        keys: &[("TabSearchEnabled", PolicyValue::Bool(false))],
-    },
-    Tweak {
         id: "promotions",
         category: "interface",
         keys: &[("PromotionsEnabled", PolicyValue::Bool(false))],
@@ -378,9 +363,9 @@ mod tests {
         let backup = dict_with(&[("MetricsReportingEnabled", Value::Boolean(true))]);
         let mut current = backup.clone();
         apply_tweak(&mut current, find_tweak("metrics").unwrap());
-        apply_tweak(&mut current, find_tweak("ntpCards").unwrap());
+        apply_tweak(&mut current, find_tweak("promotions").unwrap());
         assert_eq!(current.get("MetricsReportingEnabled").unwrap().as_boolean(), Some(false));
-        assert!(current.contains_key("NTPCardsVisible"));
+        assert!(current.contains_key("PromotionsEnabled"));
 
         for (key, value) in restore_targets(&backup) {
             match value {
@@ -394,7 +379,7 @@ mod tests {
         }
 
         assert_eq!(current.get("MetricsReportingEnabled").unwrap().as_boolean(), Some(true));
-        assert!(!current.contains_key("NTPCardsVisible"));
+        assert!(!current.contains_key("PromotionsEnabled"));
     }
 
     #[test]
@@ -435,7 +420,15 @@ mod tests {
 
     #[test]
     fn removed_tweaks_and_policies_are_gone() {
-        for id in ["manifestV2", "keystone", "browserSignin", "passwordPrompts"] {
+        for id in [
+            "manifestV2",
+            "keystone",
+            "browserSignin",
+            "passwordPrompts",
+            "sideSearch",
+            "ntpCards",
+            "tabSearch",
+        ] {
             assert!(find_tweak(id).is_none(), "{id} should not exist");
         }
         let keys: Vec<&str> = known_keys().collect();
@@ -445,6 +438,9 @@ mod tests {
             "BrowserSignin",
             "PasswordManagerEnabled",
             "AutofillAddressEnabled",
+            "SideSearchEnabled",
+            "NTPCardsVisible",
+            "TabSearchEnabled",
         ] {
             assert!(!keys.contains(&removed), "{removed} should not be written");
         }
