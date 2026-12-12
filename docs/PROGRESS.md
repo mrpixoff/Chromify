@@ -4,7 +4,7 @@
 
 ## Текущий статус
 
-**Этап 4 завершён: Новая вкладка и расширения удалены, добавлены карточка «ИИ в Chrome» и «Поисковики и !бэнги», всё проверено вживую, собран и установлен релиз.**
+**Этап 5 завершён: интерфейс упрощён до 8 ИИ-пунктов и трёх твиков приватности, бэнги пишутся в активный профиль по схеме Chrome 158, установка иконки получила админ-путь и запасной вариант, всё проверено вживую, собран и установлен релиз.**
 
 - Продукт: нативная macOS-утилита Chromify на Tauri 2 + чистый TypeScript/HTML/CSS.
 - Архитектура: без фоновых демонов, без Menu Bar extra; окно запускается по требованию.
@@ -282,5 +282,77 @@ Chrome 158 stable перестал принимать `--load-extension` («--lo
 - Запись `keywords` в живой профиль не выполнялась при запущенном Chrome: проверка шла на полной копии `Web Data`, как и требует блокировка.
 - Бэнги применяются только к профилю `Default`.
 - Возможности Chrome ограничены его политиками: отключение функции в интерфейсе не блокирует сайт `google.com` или `gemini.google.com`.
+- Сборка подписана ad hoc; нотаризация не выполнялась.
+- Светлая тема по-прежнему вне рамок.
+
+## Этап 5 — упрощение интерфейса, активный профиль, схема Chrome 158 и надёжная иконка
+
+### Решение об упрощении
+
+Из продукта убраны четыре пункта, которые дублировали системные настройки или требовали отдельного сопровождения: `manifestV2` (`ExtensionManifestV2Availability`), `keystone`, `browserSignin` и `passwordPrompts` (`PasswordManagerEnabled` + `AutofillAddressEnabled`). Все 8 ИИ-политик оставлены без изменений, общий `GenAiDefaultSettings` по-прежнему не выставляется. Дубль подсказки «Перезапустите Chrome…» удалён — осталась одна строка на карточке ИИ. Плейсхолдер своего бэнга изменён с `abc` на `!abc`.
+
+### Сделано
+
+- `src-tauri/src/policies.rs`: удалены четыре твика и их ключи; добавлен регрессионный тест `removed_tweaks_and_policies_are_gone`, который проверяет отсутствие и id, и политик.
+- `src/main.ts`: массивы `PRIVACY_TWEAKS` и `BROWSER_TWEAKS` сокращены; удалена вторая подсказка о перезапуске; плейсхолдер берётся из словаря.
+- `src/i18n/dictionaries.ts`: удалены EN/RU строки четырёх пунктов, добавлены `cache.activeProfile`, `bangs.activeProfile`, `icon.fallback`, `icon.fallbackDone`; `bangs.shortPlaceholder` = `!abc`.
+- Новый модуль `src-tauri/src/profile.rs`:
+  - читает `Local State` и определяет активный профиль по `profile.last_used`, затем первому из `profile.last_active_profiles`, затем по `profile.info_cache`;
+  - возвращает каталог (`Default`, `Profile 1`, …) и отображаемое имя;
+  - при отсутствии файла или неизвестном профиле безопасно откатывается к `Default`;
+  - три unit-теста на приоритеты и фолбэк.
+- `bangs.rs`:
+  - запись идёт в активный профиль, а не в `Default`;
+  - вставка строки соответствует схеме Chrome 158: `keyword`, `short_name`, `url`, `safe_for_autoreplace=0`, `is_active=1`, `sync_guid` — UUID v4, `originating_url='chromify://bang'`;
+  - `date_created`/`last_modified` пишутся как Windows FILETIME (`(unix + 11644473600) * 10_000_000`);
+  - обновление существующей строки Chromify и удаление при сбросе используют тот же маркер;
+  - добавлен тест схемы и live-тест `live_apply_bangs_for_inspection`, оставляющий `!yt` в копии профиля.
+- `cache.rs` и `lib.rs`: `CacheStatus`/`BangsStatus` содержат `profileName`; интерфейс показывает «Активный профиль: …» на карточках кэша и бэнгов.
+- `icon.rs`:
+  - установка пишет `Icon\r` в bundle и ставит флаг Finder `C`; возврат удаляет `Icon\r` и снимает флаг;
+  - при отказе обычной записи вызывается временный shell-скрипт через `osascript … with administrator privileges` (`cp` + `/usr/bin/SetFile -a C`, при возврате `rm -f` + `SetFile -a c`);
+  - отказ диагностируется точно: проверяются владелец/права и пробная запись, чтобы отличить Unix-права от macOS App Management (TCC), которая блокирует запись даже root;
+  - запасной вариант `icon_fallback` копирует PNG на Рабочий стол, кладёт его в буфер обмена как `«class PNGf»` и открывает окно «Информация» Finder; кнопка показывается только при отказе/отмене;
+  - `sips -s format icns` на текущей macOS отказывается писать ICNS (`Error 13`), поэтому контейнер `.icns` собирается в Rust из PNG-чанков `icp4…ic10`; конвертация обратно через `sips -s format png` подтверждена тестом;
+  - добавлены live-тесты диагностики реального Chrome, запасного варианта и админ-roundtrip; `CHROMIFY_NO_ADMIN` отключает запрос прав в автоматических прогонах.
+- `src/lib/api.ts`, `src/main.ts`, `src/styles.css`: типы `profileName`/`IconFallback`, кнопка запасного варианта на всю ширину карточки, состояние `iconFallbackVisible`.
+- `src-tauri/tauri.conf.json`: `signingIdentity` = `-`, потому что identity `Chromify Local Sign` на машине отсутствует.
+- README и этот журнал обновлены; релиз пересобран.
+
+### Ключевые файлы
+
+- `src-tauri/src/profile.rs` — определение активного профиля и его имени.
+- `src-tauri/src/bangs.rs` — схема Chrome 158, UUID, FILETIME, активный профиль.
+- `src-tauri/src/icon.rs` — админ-путь, диагностика App Management, ICNS-энкодер, запасной вариант.
+- `src-tauri/src/policies.rs` — сокращённый список твиков и регрессионный тест.
+- `src-tauri/src/cache.rs`, `src-tauri/src/lib.rs` — `profileName` и команда `icon_fallback`.
+- `src/main.ts`, `src/lib/api.ts`, `src/i18n/dictionaries.ts`, `src/styles.css` — профиль, запасная кнопка, `!abc`.
+- `src-tauri/tauri.conf.json` — ad-hoc подпись.
+
+### Проверки
+
+- `npm test` — **15 passed, 0 failed**.
+- `cargo test` — **36 passed, 0 failed, 11 ignored**.
+- **Бэнги, схема Chrome 158** (копия активного профиля `/tmp/chromify-live-profile`):
+  - `live_apply_bangs_for_inspection` → `applied !yt to profile "Mr.Пых"; managed=1`;
+  - в SQLite: `short_name=YouTube`, `keyword=!yt`, `url=https://www.youtube.com/results?search_query={searchTerms}`, `originating_url=chromify://bang`, `safe_for_autoreplace=0`, `is_active=1`, `sync_guid=6f0d5ef7-413b-432c-8e5a-f33730612c90`, `date_created=last_modified=134415407050000000`.
+- **Живая проверка `!yt`**: Chrome запущен с `--user-data-dir=/tmp/chromify-live-profile --remote-debugging-port=9223`; через CDP в `chrome://settings/searchEngines` найдены узлы `YouTube`, `!yt`, `https://www.youtube.com/results?search_query=%s`. Скриншот — `/tmp/chromify-search-engines.png`.
+- **Иконка, реальный Chrome**:
+  - NSWorkspace возвращает `false`; привилегированный `cp` возвращает `cp: /Applications/Google Chrome.app/Icon\r: Operation not permitted (1)`;
+  - владелец/права `aayulin:admin drwxrwxr-x`, Unix-права разрешают запись — причина именно App Management (TCC);
+  - `app.icns` SHA-1 до и после `c4eefc6e45b6dbde4f5c8197cf44d8d6b625ab64`, файл `Icon\r` не создан;
+  - `restore_icon` после неудачного apply вернул `custom_active=false can_restore=true`, ничего не удалив.
+- **Иконка, временное приложение** `/tmp/ChromifyIconTest.app`:
+  - apply → `custom_active=true`, `Icon\r` появился, `app.icns` не изменился;
+  - restore → `custom_active=false`, `Icon\r` удалён.
+- **Запасной вариант**: `live_real_chrome_fallback` создал `~/Desktop/Chromify Chrome Icon.png`, буфер обмена содержит `«class PNGf», 27662`, окно «Информация» Finder открылось (повторный запуск создал `… 2.png`).
+- **Интерфейс**: карточка приватности показывает только 3 пункта, в интерфейсе нет переключателя паролей, карточка ИИ цела; кэш и бэнги показывают «Активный профиль: Mr.Пых»; плейсхолдер — `!abc`.
+- **Релиз**: `npx tauri build` → `/Applications/Chromify.app` (4,5 MB, `Signature=adhoc`, `codesign --verify --deep --strict` OK) и `Chromify-macOS-AppleSilicon.dmg` (2,7 MB); DMG SHA-256 `40bebd19b1d9e18f595bd855c27d8640983266b5f18160106a958ea3c20580a8`.
+
+### Известные ограничения этапа
+
+- На этой машине macOS App Management запрещает запись в `/Applications/Google Chrome.app` даже с правами администратора (`Operation not permitted`), поэтому установка иконки на реальный Chrome не завершается без ручного разрешения в «Системные настройки → Конфиденциальность и безопасность → Управление приложениями». До этого работает запасной вариант с `Cmd + I`.
+- `sips` больше не пишет `.icns`; контейнер собирается в Rust, совместимость проверена обратной конвертацией через `sips`.
+- Бэнги по-прежнему применяются только при закрытом Chrome; запись в живой профиль не выполнялась.
 - Сборка подписана ad hoc; нотаризация не выполнялась.
 - Светлая тема по-прежнему вне рамок.

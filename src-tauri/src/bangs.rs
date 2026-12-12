@@ -1,8 +1,10 @@
+use crate::profile;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Built-in omnibox keywords. Each one is a real Chrome custom search engine:
@@ -57,7 +59,10 @@ const BUILTINS: &[Builtin] = &[
     Builtin { id: "wb", keyword: "!wb", name: "Wildberries", url: "https://www.wildberries.ru/catalog/0/search.aspx?search={searchTerms}" },
 ];
 
-const SYNC_PREFIX: &str = "chromify:";
+/// Chrome 158 expects a normal UUID in `sync_guid`. Chromify uses a valid URL
+/// in `originating_url` as the ownership marker instead of a made-up GUID.
+const ORIGIN_URL: &str = "chromify://bang";
+static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_FILE: &str = "bangs-managed.json";
 const CUSTOM_FILE: &str = "bangs-custom.json";
 const WEB_DATA_BACKUP: &str = "Web Data.bak";
@@ -89,6 +94,7 @@ pub struct BangsStatus {
     pub chrome_running: bool,
     pub backup_available: bool,
     pub managed_count: usize,
+    pub profile_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -108,11 +114,40 @@ struct KeywordRow {
     keyword: String,
 }
 
-fn now_secs() -> i64 {
+/// Chrome stores timestamps as Windows FILETIME (100 ns ticks since 1601).
+fn now_filetime() -> i64 {
+    const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| (d.as_secs() as i64 + WINDOWS_EPOCH_OFFSET_SECS).saturating_mul(10_000_000))
         .unwrap_or(0)
+}
+
+fn splitmix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A UUID v4-shaped value, unique per inserted keyword.
+fn new_sync_guid() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = GUID_COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+    let mixed = (stamp ^ (counter << 64)) as u64;
+    let a = splitmix64(mixed);
+    let b = splitmix64(a);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        (a >> 32) as u32,
+        (a >> 16) & 0xffff,
+        a & 0x0fff,
+        0x8000 | ((b >> 48) & 0x3fff),
+        b & 0xffff_ffff_ffff,
+    )
 }
 
 fn chrome_root() -> Result<PathBuf, String> {
@@ -157,7 +192,7 @@ fn chrome_running() -> bool {
 }
 
 fn web_data_path(root: &Path) -> PathBuf {
-    root.join("Default").join("Web Data")
+    profile::active_profile(root).path(root).join("Web Data")
 }
 
 /// Quotes a value for SQLite's single-quoted string syntax.
@@ -251,6 +286,7 @@ fn ensure_backup(root: &Path, config: &Path) -> Result<(), String> {
 }
 
 fn status_at(root: &Path, config: &Path) -> BangsStatus {
+    let active = profile::active_profile(root);
     let db = web_data_path(root);
     let existing = read_keywords(&db).unwrap_or_default();
     let existing_keywords: Vec<&str> = existing.iter().map(|row| row.keyword.as_str()).collect();
@@ -284,6 +320,7 @@ fn status_at(root: &Path, config: &Path) -> BangsStatus {
         chrome_running: !isolated() && chrome_running(),
         backup_available: backup_available(config),
         managed_count: managed.rows.len(),
+        profile_name: active.name,
     }
 }
 
@@ -308,7 +345,7 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
     let custom = load_custom(config);
     let existing = read_keywords(&db)?;
     let mut managed = load_managed(config);
-    let stamp = now_secs();
+    let stamp = now_filetime();
 
     let desired: Vec<(String, String, String)> = ids
         .iter()
@@ -331,9 +368,10 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
             // by hand is left exactly as it is.
             if managed.rows.iter().any(|entry| entry.id == row.id) {
                 statements.push_str(&format!(
-                    "UPDATE keywords SET short_name={}, url={}, is_active=1, last_modified={} WHERE id={};\n",
+                    "UPDATE keywords SET short_name={}, url={}, originating_url={}, safe_for_autoreplace=0, is_active=1, last_modified={} WHERE id={};\n",
                     sql_text(name),
                     sql_text(url),
+                    sql_text(ORIGIN_URL),
                     stamp,
                     row.id
                 ));
@@ -342,13 +380,14 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
         }
 
         statements.push_str(&format!(
-            "INSERT INTO keywords (short_name, keyword, favicon_url, url, safe_for_autoreplace, created_by_policy, is_active, last_modified, date_created, sync_guid) VALUES ({}, {}, '', {}, 0, 0, 1, {}, {}, {});\n",
+            "INSERT INTO keywords (short_name, keyword, favicon_url, url, originating_url, safe_for_autoreplace, created_by_policy, is_active, last_modified, date_created, sync_guid) VALUES ({}, {}, '', {}, {}, 0, 0, 1, {}, {}, {});\n",
             sql_text(name),
             sql_text(keyword),
             sql_text(url),
+            sql_text(ORIGIN_URL),
             stamp,
             stamp,
-            sql_text(&format!("{SYNC_PREFIX}{keyword}"))
+            sql_text(&new_sync_guid())
         ));
     }
 
@@ -357,10 +396,9 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
         let keep = desired.iter().any(|(keyword, _, _)| *keyword == entry.keyword);
         if !keep {
             statements.push_str(&format!(
-                "DELETE FROM keywords WHERE id={} AND (sync_guid LIKE '{}%' OR keyword={});\n",
+                "DELETE FROM keywords WHERE id={} AND originating_url={};\n",
                 entry.id,
-                SYNC_PREFIX,
-                sql_text(&entry.keyword)
+                sql_text(ORIGIN_URL)
             ));
         }
         keep
@@ -395,16 +433,15 @@ fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
         let mut statements = String::from("BEGIN;\n");
         for entry in &managed.rows {
             statements.push_str(&format!(
-                "DELETE FROM keywords WHERE id={} AND (sync_guid LIKE '{}%' OR keyword={});\n",
+                "DELETE FROM keywords WHERE id={} AND originating_url={};\n",
                 entry.id,
-                SYNC_PREFIX,
-                sql_text(&entry.keyword)
+                sql_text(ORIGIN_URL)
             ));
         }
         // Catch any Chromify row even if the manifest was lost.
         statements.push_str(&format!(
-            "DELETE FROM keywords WHERE sync_guid LIKE '{}%';\n",
-            SYNC_PREFIX
+            "DELETE FROM keywords WHERE originating_url={};\n",
+            sql_text(ORIGIN_URL)
         ));
         statements.push_str("COMMIT;\n");
         run_sql(&db, &statements)?;
@@ -416,7 +453,7 @@ fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
 fn normalize_keyword(short: &str) -> Result<String, String> {
     let trimmed = short.trim();
     if trimmed.is_empty() {
-        return Err("Enter a short name, for example “abc”.".to_string());
+        return Err("Enter a short name, for example “!abc”.".to_string());
     }
     if trimmed.chars().any(char::is_whitespace) {
         return Err("The short name cannot contain spaces.".to_string());
@@ -553,6 +590,39 @@ mod tests {
     }
 
     #[test]
+    fn inserted_rows_match_the_chrome_158_schema() {
+        let (root, config) = temp_dirs("schema");
+        apply_at(&root, &config, &["yt".to_string()]).unwrap();
+
+        let raw = run_sql(
+            &web_data_path(&root),
+            "SELECT keyword, short_name, url, is_active, safe_for_autoreplace, originating_url, sync_guid FROM keywords WHERE keyword='!yt';",
+        )
+        .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+
+        assert_eq!(row["keyword"], "!yt");
+        assert_eq!(row["short_name"], "YouTube");
+        assert_eq!(row["url"], "https://www.youtube.com/results?search_query={searchTerms}");
+        assert_eq!(row["is_active"], 1);
+        assert_eq!(row["safe_for_autoreplace"], 0);
+        assert_eq!(row["originating_url"], ORIGIN_URL);
+
+        let guid = row["sync_guid"].as_str().unwrap();
+        assert_eq!(guid.len(), 36, "sync_guid must look like a UUID");
+        assert_eq!(guid.as_bytes()[8], b'-');
+        assert_eq!(guid.as_bytes()[13], b'-');
+        assert_eq!(guid.as_bytes()[18], b'-');
+        assert_eq!(guid.as_bytes()[23], b'-');
+        assert_eq!(guid.as_bytes()[14], b'4', "UUID version 4");
+        assert!(matches!(guid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
     fn reapply_updates_without_duplicating() {
         let (root, config) = temp_dirs("reapply");
         apply_at(&root, &config, &["yt".to_string()]).unwrap();
@@ -634,6 +704,21 @@ mod tests {
         let status = status_at(&root, &config);
         let yt = status.bangs.iter().find(|bang| bang.id == "yt").unwrap();
         assert!(yt.selected);
+    }
+
+    /// Leaves `!yt` in the copy so it can be inspected in
+    /// `chrome://settings/searchEngines`. Run explicitly:
+    /// `CHROMIFY_CHROME_ROOT=/tmp/chromify-live-profile \
+    ///  CHROMIFY_CONFIG_DIR=/tmp/chromify-live-config \
+    ///  cargo test live_apply_bangs_for_inspection -- --ignored --nocapture`
+    #[test]
+    #[ignore = "leaves a keyword in the Chrome Web Data copy named by CHROMIFY_CHROME_ROOT"]
+    fn live_apply_bangs_for_inspection() {
+        let status = bangs_apply(vec!["yt".to_string()]).expect("apply");
+        eprintln!(
+            "applied !yt to profile {:?}; managed={}",
+            status.profile_name, status.managed_count
+        );
     }
 
     /// Live check against a copied Web Data database. Run explicitly:

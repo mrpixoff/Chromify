@@ -4,6 +4,7 @@ mod chrome;
 mod icon;
 mod locale;
 mod policies;
+mod profile;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,7 @@ pub fn run() {
             icon::dock_icons,
             icon::apply_icon,
             icon::restore_icon,
+            icon::icon_fallback,
             policies::policies_status,
             policies::set_policy,
             policies::reset_policies,
@@ -73,8 +75,13 @@ mod live_tests {
     use std::process::Command;
 
     fn keywords() -> String {
-        let root = std::env::var("CHROMIFY_CHROME_ROOT").expect("CHROMIFY_CHROME_ROOT is required");
-        let db = format!("{root}/Default/Web Data");
+        let root = std::path::PathBuf::from(
+            std::env::var("CHROMIFY_CHROME_ROOT").expect("CHROMIFY_CHROME_ROOT is required"),
+        );
+        let db = profile::active_profile(&root)
+            .path(&root)
+            .join("Web Data");
+        let db = db.to_string_lossy().into_owned();
         let output = Command::new("/usr/bin/sqlite3")
             .arg(&db)
             .arg("SELECT keyword FROM keywords ORDER BY keyword;")

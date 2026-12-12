@@ -42,6 +42,12 @@ export interface CacheStatus {
   profileCount: number;
   running: boolean;
   categories: CacheCategory[];
+  profileName: string;
+}
+
+export interface IconFallback {
+  path: string;
+  message: string;
 }
 
 export interface ResetOutcome {
@@ -64,6 +70,7 @@ export interface BangsStatus {
   chromeRunning: boolean;
   backupAvailable: boolean;
   managedCount: number;
+  profileName: string;
 }
 
 interface TauriInternals {
@@ -149,6 +156,11 @@ export async function restoreIcon(): Promise<IconStatus> {
   return invoke<IconStatus>("restore_icon");
 }
 
+export async function iconFallback(): Promise<IconFallback> {
+  if (!isTauri()) throw new Error("Icons are available in the desktop app.");
+  return invoke<IconFallback>("icon_fallback");
+}
+
 export async function getPolicies(): Promise<PolicyStatus> {
   if (!isTauri()) return { tweaks: [], backupAvailable: false };
   return invoke<PolicyStatus>("policies_status");
@@ -161,7 +173,7 @@ export async function setPolicy(id: string, enabled: boolean): Promise<PolicySta
 
 export async function getCacheStatus(): Promise<CacheStatus> {
   if (!isTauri()) {
-    return { chromeFound: false, profileCount: 0, running: false, categories: [] };
+    return { chromeFound: false, profileCount: 0, running: false, categories: [], profileName: "" };
   }
   return invoke<CacheStatus>("cache_status");
 }
@@ -178,7 +190,13 @@ export async function resetAll(): Promise<ResetOutcome> {
 
 export async function getBangs(): Promise<BangsStatus> {
   if (!isTauri()) {
-    return { bangs: [], chromeRunning: false, backupAvailable: false, managedCount: 0 };
+    return {
+      bangs: [],
+      chromeRunning: false,
+      backupAvailable: false,
+      managedCount: 0,
+      profileName: "",
+    };
   }
   return invoke<BangsStatus>("bangs_status");
 }

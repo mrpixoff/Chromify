@@ -720,6 +720,13 @@ button:focus-visible {
   gap: 8px;
 }
 
+.icon-fallback {
+  width: calc(100% - 28px);
+  margin: 0 14px 12px;
+  justify-content: center;
+  text-align: center;
+}
+
 .group-footer {
   display: flex;
   align-items: center;

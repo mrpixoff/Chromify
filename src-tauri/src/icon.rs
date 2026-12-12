@@ -5,6 +5,7 @@ use objc2_app_kit::{NSImage, NSWorkspace, NSWorkspaceIconCreationOptions};
 use objc2_foundation::NSString;
 use serde::Serialize;
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +38,13 @@ pub struct IconStatus {
 pub struct DockIcons {
     pub finder: String,
     pub safari: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconFallback {
+    pub path: String,
+    pub message: String,
 }
 
 fn config_dir() -> Result<PathBuf, String> {
@@ -251,11 +259,19 @@ pub fn preview_icon(file_name: String, data_base64: String) -> Result<IconPrevie
 #[tauri::command]
 pub fn icon_status() -> IconStatus {
     let applied = applied_path().ok().filter(|path| path.is_file());
-    let current_icon = applied.as_deref().and_then(read_data_url).or_else(native_chrome_icon);
-    let can_restore = backup_png_path().map(|path| path.is_file()).unwrap_or(false);
+    let custom_active = icon_resource_path().is_file() || applied.is_some();
+    let current_icon = applied
+        .as_deref()
+        .and_then(read_data_url)
+        .or_else(custom_icon_data_url)
+        .or_else(native_chrome_icon);
+    let can_restore = custom_active
+        || backup_png_path()
+            .map(|path| path.is_file())
+            .unwrap_or(false);
     IconStatus {
         chrome_found: chrome_found(),
-        custom_active: applied.is_some(),
+        custom_active,
         can_restore,
         current_icon,
         native_icon: native_chrome_icon(),
@@ -314,6 +330,199 @@ fn ensure_backup() -> Result<(), String> {
     Err("Could not back up the current Chrome icon.".to_string())
 }
 
+fn icon_resource_path() -> PathBuf {
+    chrome_app_path().join("Icon\r")
+}
+
+fn escape_shell(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn escape_applescript(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn current_uid() -> Option<u32> {
+    let output = Command::new("/usr/bin/id").arg("-u").output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// Explains whether the block is a Unix permission problem or macOS App
+/// Management (TCC), which also denies root writes to Chrome.app.
+fn write_denial_reason(app: &Path) -> String {
+    let app_text = app.display();
+    let stat = Command::new("/usr/bin/stat")
+        .args(["-f", "%Su:%Sg %Sp", &app.to_string_lossy()])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown owner/permissions".to_string());
+
+    let mode_writable = fs::metadata(app)
+        .ok()
+        .map(|meta| {
+            let mode = meta.mode();
+            if current_uid() == Some(meta.uid()) {
+                mode & 0o200 != 0
+            } else {
+                mode & 0o002 != 0
+            }
+        })
+        .unwrap_or(false);
+
+    let probe = app.join(".chromify-write-probe");
+    let probe_ok = fs::write(&probe, b"chromify").is_ok();
+    if probe_ok {
+        let _ = fs::remove_file(&probe);
+    }
+
+    if mode_writable && !probe_ok {
+        format!(
+            "macOS blocked the write to {app_text} (owner/permissions: {stat}). Unix permissions allow writing, so the block comes from App Management (System Settings → Privacy & Security → App Management). Allow Chromify or Terminal there, or use the fallback: copy the squircle and press Cmd + I on Chrome."
+        )
+    } else if !mode_writable {
+        format!(
+            "macOS denied the write to {app_text} (owner/permissions: {stat}). The current user cannot modify this bundle; grant write access or use the fallback: copy the squircle and press Cmd + I on Chrome."
+        )
+    } else {
+        format!("The bundle {app_text} refused the icon change (owner/permissions: {stat}).")
+    }
+}
+
+fn run_admin_script(body: &str) -> Result<(), String> {
+    let dir = temp_dir()?;
+    let script = dir.join("icon.sh");
+    let contents = format!("#!/bin/sh\nset -e\n{body}\n");
+    fs::write(&script, contents)
+        .map_err(|error| format!("Could not prepare the admin action: {error}"))?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("Could not prepare the admin action: {error}"))?;
+
+    let command = format!("/bin/sh {}", script.display());
+    let applescript = format!(
+        "do shell script \"{}\" with administrator privileges",
+        escape_applescript(&command)
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(applescript)
+        .output()
+        .map_err(|error| format!("Could not ask macOS for administrator rights: {error}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+fn describe_admin_failure(detail: &str, app: &Path) -> String {
+    let lowered = detail.to_lowercase();
+    if lowered.contains("user canceled") || lowered.contains("(-128)") || lowered.contains("отмен") {
+        return "The administrator request was canceled. No changes were made.".to_string();
+    }
+    if lowered.contains("not permitted") || lowered.contains("permission denied") {
+        if detail.is_empty() {
+            write_denial_reason(app)
+        } else {
+            format!("{detail}. {}", write_denial_reason(app))
+        }
+    } else {
+        write_denial_reason(app)
+    }
+}
+
+fn icns_chunk(kind: &[u8; 4], png: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::with_capacity(8 + png.len());
+    chunk.extend_from_slice(kind);
+    chunk.extend_from_slice(&((8 + png.len()) as u32).to_be_bytes());
+    chunk.extend_from_slice(png);
+    chunk
+}
+
+/// Builds a modern ICNS container with PNG payloads. `sips` on current macOS
+/// versions refuses to write `.icns`, so Chromify writes the container itself.
+fn encode_png_as_icns(path: &Path) -> Result<Vec<u8>, String> {
+    let source = image::open(path)
+        .map_err(|error| format!("Could not read the squircle: {error}"))?
+        .to_rgba8();
+
+    let sizes: [(u32, &[u8; 4]); 7] = [
+        (16, b"icp4"),
+        (32, b"icp5"),
+        (64, b"icp6"),
+        (128, b"ic07"),
+        (256, b"ic08"),
+        (512, b"ic09"),
+        (1024, b"ic10"),
+    ];
+
+    let mut chunks = Vec::new();
+    for (size, kind) in sizes {
+        let resized = imageops::resize(&source, size, size, imageops::FilterType::Lanczos3);
+        let mut png = Vec::new();
+        resized
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|error| format!("Could not encode the .icns payload: {error}"))?;
+        chunks.extend(icns_chunk(kind, &png));
+    }
+
+    let mut output = Vec::with_capacity(8 + chunks.len());
+    output.extend_from_slice(b"icns");
+    output.extend_from_slice(&((8 + chunks.len()) as u32).to_be_bytes());
+    output.extend_from_slice(&chunks);
+    Ok(output)
+}
+
+fn png_to_icns(preview: &Path) -> Result<PathBuf, String> {
+    let dir = temp_dir()?;
+    let icns = dir.join("icon.icns");
+    let bytes = encode_png_as_icns(preview)?;
+    fs::write(&icns, bytes).map_err(|error| format!("Could not write the .icns file: {error}"))?;
+    Ok(icns)
+}
+
+fn set_icon_with_admin(preview: &Path) -> Result<(), String> {
+    let app = chrome_app_path();
+    let icns = png_to_icns(preview)?;
+    let body = format!(
+        "APP={}\nICNS={}\ncp \"$ICNS\" \"$APP/Icon$(printf '\\r')\"\n/usr/bin/SetFile -a C \"$APP\"",
+        escape_shell(&app.to_string_lossy()),
+        escape_shell(&icns.to_string_lossy()),
+    );
+    run_admin_script(&body).map_err(|error| describe_admin_failure(&error, &app))?;
+    if !icon_resource_path().is_file() {
+        return Err(format!(
+            "The custom icon file was not created. {}",
+            write_denial_reason(&app)
+        ));
+    }
+    Ok(())
+}
+
+fn clear_icon_with_admin() -> Result<(), String> {
+    let app = chrome_app_path();
+    let body = format!(
+        "APP={}\nrm -f \"$APP/Icon$(printf '\\r')\"\n/usr/bin/SetFile -a c \"$APP\"",
+        escape_shell(&app.to_string_lossy()),
+    );
+    run_admin_script(&body).map_err(|error| describe_admin_failure(&error, &app))?;
+    if icon_resource_path().is_file() {
+        return Err(format!(
+            "The custom icon file is still present. {}",
+            write_denial_reason(&app)
+        ));
+    }
+    Ok(())
+}
+
+fn admin_allowed() -> bool {
+    std::env::var_os("CHROMIFY_NO_ADMIN").is_none()
+}
+
 fn set_file_icon(image_path: Option<&Path>) -> Result<(), String> {
     if !chrome_found() {
         return Err("Google Chrome was not found in /Applications.".to_string());
@@ -338,13 +547,25 @@ fn set_file_icon(image_path: Option<&Path>) -> Result<(), String> {
         NSWorkspaceIconCreationOptions(0),
     );
     if !applied {
-        return Err("macOS refused to change the Chrome icon.".to_string());
+        return Err(format!(
+            "NSWorkspace could not set the Chrome icon. {}",
+            write_denial_reason(&chrome_app_path())
+        ));
     }
     Ok(())
 }
 
 fn refresh_dock() {
     let _ = Command::new("/usr/bin/killall").arg("Dock").status();
+}
+
+fn custom_icon_data_url() -> Option<String> {
+    let resource = icon_resource_path();
+    if !resource.is_file() {
+        return None;
+    }
+    let png = convert_icns_to_png(&resource).ok()?;
+    Some(data_url(&png))
 }
 
 #[tauri::command]
@@ -354,7 +575,18 @@ pub fn apply_icon() -> Result<IconStatus, String> {
         return Err("Choose an image before applying it.".to_string());
     }
     ensure_backup()?;
-    set_file_icon(Some(&preview))?;
+
+    let native_result = set_file_icon(Some(&preview));
+    let native_ok = native_result.is_ok() && icon_resource_path().is_file();
+    if !native_ok {
+        if !admin_allowed() {
+            return Err(native_result.err().unwrap_or_else(|| {
+                "macOS refused to change the Chrome icon.".to_string()
+            }));
+        }
+        set_icon_with_admin(&preview)?;
+    }
+
     fs::copy(&preview, applied_path()?)
         .map_err(|error| format!("Could not remember the applied icon: {error}"))?;
     refresh_dock();
@@ -363,23 +595,68 @@ pub fn apply_icon() -> Result<IconStatus, String> {
 
 #[tauri::command]
 pub fn restore_icon() -> Result<IconStatus, String> {
-    // Clearing the custom icon lets Finder fall back to the app bundle's own
-    // .icns, which is the most faithful "native" icon. The PNG backup is a
-    // fallback in case clearing is refused for some reason.
-    if let Err(clear_error) = set_file_icon(None) {
-        let backup = backup_png_path()?;
-        if backup.is_file() {
-            set_file_icon(Some(&backup))?;
-        } else {
-            return Err(clear_error);
+    // Clearing the custom icon lets Finder fall back to the bundle's own
+    // app.icns, which is the most faithful native icon.
+    let resource = icon_resource_path();
+    if resource.is_file() {
+        let native_ok = set_file_icon(None).is_ok() && !icon_resource_path().is_file();
+        if !native_ok {
+            if !admin_allowed() {
+                return Err(
+                    "macOS refused to clear the custom Chrome icon.".to_string()
+                );
+            }
+            clear_icon_with_admin()?;
         }
     }
+
     let applied = applied_path()?;
     if applied.is_file() {
         let _ = fs::remove_file(applied);
     }
     refresh_dock();
     Ok(icon_status())
+}
+
+#[tauri::command]
+pub fn icon_fallback() -> Result<IconFallback, String> {
+    let preview = preview_path()?;
+    if !preview.is_file() {
+        return Err("Choose an image before applying it.".to_string());
+    }
+
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let desktop = PathBuf::from(home).join("Desktop");
+    fs::create_dir_all(&desktop)
+        .map_err(|error| format!("Could not open the Desktop folder: {error}"))?;
+    let mut target = desktop.join("Chromify Chrome Icon.png");
+    let mut index = 2;
+    while target.is_file() {
+        target = desktop.join(format!("Chromify Chrome Icon {index}.png"));
+        index += 1;
+    }
+    fs::copy(&preview, &target)
+        .map_err(|error| format!("Could not copy the squircle: {error}"))?;
+
+    let path = target.to_string_lossy().to_string();
+    let clipboard = format!(
+        "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
+        escape_applescript(&path)
+    );
+    let _ = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(clipboard)
+        .status();
+    let info = format!(
+        "tell application \"Finder\"\nactivate\nopen information window of (POSIX file \"{}\" as alias)\nend tell",
+        escape_applescript(&chrome_app_string())
+    );
+    let _ = Command::new("/usr/bin/osascript").arg("-e").arg(info).status();
+
+    Ok(IconFallback {
+        message: "Squircle copied to the clipboard and Finder Get Info opened.".to_string(),
+        path,
+    })
 }
 
 #[cfg(test)]
@@ -420,6 +697,42 @@ mod tests {
     }
 
     #[test]
+    fn icns_container_embeds_png_sizes_and_can_be_read_back() {
+        let rendered = render_squircle(&solid(256, 256, [30, 140, 90, 255]));
+        let dir = temp_dir().expect("temp folder");
+        let png = dir.join("source.png");
+        rendered.save(&png).expect("save png");
+
+        let icns = encode_png_as_icns(&png).expect("encode icns");
+        assert_eq!(&icns[..4], b"icns");
+        assert_eq!(
+            u32::from_be_bytes(icns[4..8].try_into().unwrap()) as usize,
+            icns.len()
+        );
+        for kind in [b"icp4", b"icp5", b"icp6", b"ic07", b"ic08", b"ic09", b"ic10"] {
+            assert!(
+                icns.windows(4).any(|window| window == kind),
+                "missing {} chunk",
+                String::from_utf8_lossy(kind)
+            );
+        }
+
+        let icns_path = dir.join("icon.icns");
+        fs::write(&icns_path, &icns).expect("write icns");
+        let png_path = dir.join("converted.png");
+        let status = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&icns_path)
+            .arg("--out")
+            .arg(&png_path)
+            .status()
+            .expect("run sips");
+        assert!(status.success(), "sips could not read the generated .icns");
+        assert!(png_path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn preview_survives_a_render_round_trip() {
         let rendered = render_squircle(&solid(256, 256, [90, 90, 90, 255]));
         let dir = temp_dir().expect("temp folder");
@@ -429,6 +742,71 @@ mod tests {
         assert_eq!(decoded.dimensions(), (ICON_SIZE, ICON_SIZE));
         assert_eq!(decoded.get_pixel(ICON_SIZE / 2, ICON_SIZE / 2)[3], 255);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn save_test_preview() {
+        let rendered = render_squircle(&solid(512, 512, [10, 132, 255, 255]));
+        rendered
+            .save(preview_path().expect("preview path"))
+            .expect("save preview");
+    }
+
+    /// Probes the real Chrome bundle and prints whether the block is Unix
+    /// permissions or App Management. Run explicitly:
+    /// `CHROMIFY_CONFIG_DIR=/tmp/chromify-icon-config \
+    ///  cargo test live_real_chrome_permission_diagnosis -- --ignored --nocapture`
+    #[test]
+    #[ignore = "probes the real /Applications/Google Chrome.app bundle"]
+    fn live_real_chrome_permission_diagnosis() {
+        save_test_preview();
+        let app = chrome_app_path();
+        eprintln!("bundle: {}", app.display());
+        eprintln!("Icon\\r exists: {}", icon_resource_path().is_file());
+        match set_file_icon(Some(&preview_path().expect("preview"))) {
+            Ok(()) => eprintln!("NSWorkspace: unexpectedly succeeded"),
+            Err(error) => eprintln!("NSWorkspace: {error}"),
+        }
+        eprintln!("cause: {}", write_denial_reason(&app));
+    }
+
+    /// Copies the squircle to the Desktop and opens Finder Get Info. Run:
+    /// `CHROMIFY_CONFIG_DIR=/tmp/chromify-icon-config \
+    ///  cargo test live_real_chrome_fallback -- --ignored --nocapture`
+    #[test]
+    #[ignore = "copies a file to the Desktop and opens Finder Get Info"]
+    fn live_real_chrome_fallback() {
+        save_test_preview();
+        let outcome = icon_fallback().expect("fallback");
+        eprintln!("fallback path: {}", outcome.path);
+        assert!(Path::new(&outcome.path).is_file());
+    }
+
+    /// Attempts the full apply/restore flow on the real Chrome bundle. It will
+    /// fail while App Management denies writes; the test prints the exact
+    /// cause. Run with `CHROMIFY_CONFIG_DIR=/tmp/chromify-icon-config` and
+    /// without `CHROMIFY_NO_ADMIN`.
+    #[test]
+    #[ignore = "may show a macOS administrator prompt against the real Chrome bundle"]
+    fn live_real_chrome_admin_roundtrip() {
+        save_test_preview();
+        match apply_icon() {
+            Ok(status) => {
+                eprintln!("apply succeeded: custom_active={}", status.custom_active);
+                let restored = restore_icon().expect("restore");
+                eprintln!("restore: custom_active={}", restored.custom_active);
+            }
+            Err(error) => {
+                eprintln!("apply failed: {error}");
+                match restore_icon() {
+                    Ok(status) => eprintln!(
+                        "restore after failed apply: custom_active={} can_restore={}",
+                        status.custom_active, status.can_restore
+                    ),
+                    Err(restore_error) => eprintln!("restore failed: {restore_error}"),
+                }
+            }
+        }
+        eprintln!("Icon\\r exists: {}", icon_resource_path().is_file());
     }
 
     /// Applies and restores the icon on the bundle named by CHROMIFY_CHROME_APP.

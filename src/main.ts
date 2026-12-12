@@ -8,6 +8,7 @@ import {
   getChromeStatus,
   getDockIcons,
   getIconStatus,
+  iconFallback,
   getPolicies,
   getSystemLocale,
   launchTestProfile,
@@ -59,12 +60,6 @@ const INTERFACE_TWEAKS: TweakMeta[] = [
     tip: "tweaks.ntpCardsTip",
   },
   {
-    id: "passwordPrompts",
-    title: "tweaks.passwordPrompts",
-    meta: "tweaks.passwordPromptsMeta",
-    tip: "tweaks.passwordPromptsTip",
-  },
-  {
     id: "tabSearch",
     title: "tweaks.tabSearch",
     meta: "tweaks.tabSearchMeta",
@@ -91,28 +86,10 @@ const PRIVACY_TWEAKS: TweakMeta[] = [  {
     tip: "tweaks.metricsTip",
   },
   {
-    id: "browserSignin",
-    title: "tweaks.browserSignin",
-    meta: "tweaks.browserSigninMeta",
-    tip: "tweaks.browserSigninTip",
-  },
-  {
-    id: "keystone",
-    title: "tweaks.keystone",
-    meta: "tweaks.keystoneMeta",
-    tip: "tweaks.keystoneTip",
-  },
-  {
     id: "httpsOnly",
     title: "tweaks.httpsOnly",
     meta: "tweaks.httpsOnlyMeta",
     tip: "tweaks.httpsOnlyTip",
-  },
-  {
-    id: "manifestV2",
-    title: "tweaks.manifestV2",
-    meta: "tweaks.manifestV2Meta",
-    tip: "tweaks.manifestV2Tip",
   },
 ];
 
@@ -177,6 +154,7 @@ let cacheBusy = false;
 let bangsBusy = false;
 let resetBusy = false;
 let selectedCache = new Set<string>(["cache", "serviceWorker"]);
+let iconFallbackVisible = false;
 let selectedBangs = new Set<string>();
 let bangFilter = "";
 let statusTimer: number | undefined;
@@ -367,6 +345,10 @@ function template(): string {
           </div>
         </div>
 
+        <button class="button icon-fallback" id="icon-fallback" type="button" hidden>
+          <span data-i18n="icon.fallback"></span>
+        </button>
+
         <input
           id="icon-input"
           type="file"
@@ -390,9 +372,6 @@ function template(): string {
         </div>
         <div class="group-body">
           ${tweakRows(PRIVACY_TWEAKS)}
-        </div>
-        <div class="group-footer">
-          <span class="group-note" data-i18n="tweaks.restartHint"></span>
         </div>
       </section>
 
@@ -454,6 +433,10 @@ function template(): string {
             ${hint("bangs.tip")}
           </h2>
           <span class="group-count" id="bangs-count"></span>
+        </div>
+
+        <div class="group-meta">
+          <span id="bangs-profile"></span>
         </div>
 
         <div class="bangs-toolbar">
@@ -660,6 +643,7 @@ function renderIconState(): void {
   const applyButton = document.querySelector<HTMLButtonElement>("#apply-icon");
   const restoreButton = document.querySelector<HTMLButtonElement>("#restore-icon");
   const chooseButton = document.querySelector<HTMLButtonElement>("#choose-icon");
+  const fallbackButton = document.querySelector<HTMLButtonElement>("#icon-fallback");
   const meta = document.querySelector<HTMLElement>("#icon-meta");
   const applyLabel = document.querySelector<HTMLElement>("#apply-label");
   const restoreLabel = document.querySelector<HTMLElement>("#restore-label");
@@ -696,6 +680,10 @@ function renderIconState(): void {
     restoreButton.disabled = iconBusy !== null || !(iconStatus?.canRestore ?? false);
   }
   if (chooseButton) chooseButton.disabled = iconBusy === "apply" || iconBusy === "restore";
+  if (fallbackButton) {
+    fallbackButton.hidden = !iconFallbackVisible || iconBusy !== null;
+    fallbackButton.disabled = iconBusy !== null;
+  }
 
   if (applyLabel) {
     applyLabel.textContent = iconBusy === "apply" ? t("icon.applying") : t("icon.apply");
@@ -737,9 +725,17 @@ function renderCache(): void {
 
   const profiles = document.querySelector<HTMLElement>("#cache-profiles");
   if (profiles) {
-    profiles.textContent = cacheStatus
-      ? interpolate(t("cache.profiles"), { count: String(cacheStatus.profileCount) })
-      : "";
+    if (!cacheStatus) {
+      profiles.textContent = "";
+    } else {
+      const parts = [
+        interpolate(t("cache.profiles"), { count: String(cacheStatus.profileCount) }),
+      ];
+      if (cacheStatus.profileName) {
+        parts.push(interpolate(t("cache.activeProfile"), { name: cacheStatus.profileName }));
+      }
+      profiles.textContent = parts.join(" · ");
+    }
   }
 
   for (const row of CACHE_ROWS) {
@@ -823,6 +819,14 @@ function renderBangs(): void {
   }
 
   if (count) count.textContent = interpolate(t("bangs.count"), { count: String(selectedBangs.size) });
+
+  const profile = document.querySelector<HTMLElement>("#bangs-profile");
+  if (profile) {
+    profile.textContent =
+      bangs?.profileName
+        ? interpolate(t("bangs.activeProfile"), { name: bangs.profileName })
+        : "";
+  }
 
   const running = bangs?.chromeRunning ?? false;
   const note = document.querySelector<HTMLElement>("#bangs-note");
@@ -1081,6 +1085,7 @@ async function previewFile(file: File): Promise<void> {
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     pendingPreview = await previewIcon(file.name, bytesToBase64(bytes));
+    iconFallbackVisible = false;
   } catch (error) {
     showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
   } finally {
@@ -1096,8 +1101,10 @@ async function handleApplyIcon(): Promise<void> {
   try {
     iconStatus = await applyIcon();
     pendingPreview = null;
+    iconFallbackVisible = false;
     showToast(t("icon.applied"), "success");
   } catch (error) {
+    iconFallbackVisible = true;
     showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
   } finally {
     iconBusy = null;
@@ -1112,12 +1119,23 @@ async function handleRestoreIcon(): Promise<void> {
   try {
     iconStatus = await restoreIcon();
     pendingPreview = null;
+    iconFallbackVisible = false;
     showToast(t("icon.restored"), "success");
   } catch (error) {
     showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
   } finally {
     iconBusy = null;
     renderIconState();
+  }
+}
+
+async function handleIconFallback(): Promise<void> {
+  if (iconBusy) return;
+  try {
+    const result = await iconFallback();
+    showToast(interpolate(t("icon.fallbackDone"), { path: result.path }), "success");
+  } catch (error) {
+    showToast(interpolate(t("icon.error"), { error: errorMessage(error) }), "error");
   }
 }
 
@@ -1190,6 +1208,9 @@ function bindEvents(): void {
   });
   document.querySelector<HTMLButtonElement>("#restore-icon")?.addEventListener("click", () => {
     void handleRestoreIcon();
+  });
+  document.querySelector<HTMLButtonElement>("#icon-fallback")?.addEventListener("click", () => {
+    void handleIconFallback();
   });
 
   for (const toggle of document.querySelectorAll<HTMLButtonElement>("[data-tweak]")) {

@@ -1,3 +1,4 @@
+use crate::profile;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -139,12 +140,14 @@ pub struct CacheStatus {
     pub profile_count: usize,
     pub running: bool,
     pub categories: Vec<CacheCategory>,
+    pub profile_name: String,
 }
 
 #[tauri::command]
 pub fn cache_status() -> CacheStatus {
     let root = chrome_root().unwrap_or_default();
     let chrome_found = root.is_dir();
+    let active = profile::active_profile(&root);
     let (profile_count, categories) = scan_root(&root);
     CacheStatus {
         chrome_found,
@@ -157,6 +160,7 @@ pub fn cache_status() -> CacheStatus {
                 bytes,
             })
             .collect(),
+        profile_name: active.name,
     }
 }
 

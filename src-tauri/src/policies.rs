@@ -61,14 +61,6 @@ const TWEAKS: &[Tweak] = &[
         keys: &[("NTPCardsVisible", PolicyValue::Bool(false))],
     },
     Tweak {
-        id: "passwordPrompts",
-        category: "interface",
-        keys: &[
-            ("PasswordManagerEnabled", PolicyValue::Bool(false)),
-            ("AutofillAddressEnabled", PolicyValue::Bool(false)),
-        ],
-    },
-    Tweak {
         id: "tabSearch",
         category: "interface",
         keys: &[("TabSearchEnabled", PolicyValue::Bool(false))],
@@ -89,24 +81,9 @@ const TWEAKS: &[Tweak] = &[
         keys: &[("MetricsReportingEnabled", PolicyValue::Bool(false))],
     },
     Tweak {
-        id: "browserSignin",
-        category: "privacy",
-        keys: &[("BrowserSignin", PolicyValue::Int(0))],
-    },
-    Tweak {
-        id: "keystone",
-        category: "privacy",
-        keys: &[("UpdateDefault", PolicyValue::Int(0))],
-    },
-    Tweak {
         id: "httpsOnly",
         category: "privacy",
         keys: &[("HttpsOnlyMode", PolicyValue::Str("force_enabled"))],
-    },
-    Tweak {
-        id: "manifestV2",
-        category: "privacy",
-        keys: &[("ExtensionManifestV2Availability", PolicyValue::Int(2))],
     },
     // AI is opt-in, one feature at a time. We deliberately never set
     // GenAiDefaultSettings: turning off a single item must not mute them all.
@@ -428,7 +405,7 @@ mod tests {
 
         let dict = dict_with(&[
             ("MetricsReportingEnabled", Value::Boolean(false)),
-            ("BrowserSignin", Value::Integer(0.into())),
+            ("HttpsOnlyMode", Value::String("force_enabled".into())),
         ]);
         Value::Dictionary(dict.clone()).to_file_xml(&path).unwrap();
         let loaded = Value::from_file(&path).unwrap();
@@ -454,6 +431,23 @@ mod tests {
     fn backup_path_lives_in_the_config_folder() {
         let path = backup_path().expect("backup path");
         assert!(path.to_string_lossy().ends_with(".config/chromify/backup.plist"));
+    }
+
+    #[test]
+    fn removed_tweaks_and_policies_are_gone() {
+        for id in ["manifestV2", "keystone", "browserSignin", "passwordPrompts"] {
+            assert!(find_tweak(id).is_none(), "{id} should not exist");
+        }
+        let keys: Vec<&str> = known_keys().collect();
+        for removed in [
+            "ExtensionManifestV2Availability",
+            "UpdateDefault",
+            "BrowserSignin",
+            "PasswordManagerEnabled",
+            "AutofillAddressEnabled",
+        ] {
+            assert!(!keys.contains(&removed), "{removed} should not be written");
+        }
     }
 
     #[test]
