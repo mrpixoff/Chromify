@@ -1,195 +1,187 @@
 # Chromify
 
-A small, native macOS utility that makes Google Chrome quieter without extensions, accounts or an always-on daemon. Chromify is built with Tauri 2 and a hand-written TypeScript/HTML/CSS frontend. The window can be dragged by its header.
+A quiet, local control panel for Google Chrome on macOS.
 
-![Chromify — AI in Chrome and search engines & !bangs](docs/screenshots/stage-4-en.png)
+![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square)
+![Tauri 2 / Rust](https://img.shields.io/badge/Tauri%202-Rust-24C8DB?style=flat-square)
+![MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)
+
+![Chromify — settings and search keywords](docs/screenshots/stage-8-en.png)
 
 ## What it does
 
-- **Chrome icon** — drop a PNG, JPG, WebP or ICNS image, preview it as a macOS squircle and apply it to Chrome. Chromify writes the `Icon\r` resource and the Finder custom-icon flag; if macOS App Management blocks the write it retries through an administrator prompt, and only on refusal offers “Copy squircle & open Get Info” as a manual fallback. “Restore Native” removes `Icon\r` and clears the flag. The bundle signature and `app.icns` are never modified.
-- **Interface and browser elements** — turn off Google Lens and in-product promos.
-- **Privacy, speed and battery** — stop background mode, telemetry and insecure HTTP. An optional extra switch stops Chrome Sync from overwriting the Preferences data type; it never sets `SyncDisabled`.
-- **AI in Chrome** — eight independent switches, all off by default: AI Mode button, Gemini, the on-device model, Help me write, AI history search, tab comparison, theme generation and AI in DevTools. Chromify never sets the blanket `GenAiDefaultSettings` policy, so unselected features stay untouched.
-- **Search engines & !bangs** — a searchable list of 40 ready-made keywords (`!yt`, `!gh`, `!w`, …) plus your own entries. Selected keywords are written to Chrome’s own SQLite `keywords` table in the detected active profile, so typing `!yt Tab query` works in the native address bar. No extension is involved. Chromify remembers the selected list and the enabled policies in `~/.config/chromify/profile-state.json`. If keywords later disappear, the card shows how many are missing and “Quit Chrome and restore” brings them back in one click.
-- **Optional background check** — an off-by-default LaunchAgent can compare the saved list with Chrome every 6 hours. It starts `chromify --check-sync`, sends at most one macOS notification per same discrepancy and exits; there is no tray icon and no window.
-- **Cache cleanup** — shows real profile sizes, names the active profile and removes browser/media cache and Service Worker storage only. Cookies, bookmarks, history, passwords and extensions are never touched.
-- **Reset** — restores every policy Chromify changed, deletes only Chromify’s search keywords and brings back the native Chrome icon.
+- **Chrome policies.** Fourteen independent switches for interface, privacy and AI features. Everything starts off, so a fresh install changes nothing. AI features are controlled one by one; Chromify never sets the blanket `GenAiDefaultSettings` policy.
+- **Chrome icon.** Drop a PNG, JPG, WebP or ICNS file, preview it as a macOS squircle and apply it. “Restore native” removes the custom icon. If macOS blocks the write, Chromify offers an administrator prompt and a manual Finder fallback.
+- **Cache cleanup.** Shows the active profile and removes browser/media cache plus Service Worker storage. Cookies, history, bookmarks, passwords and extensions are untouched.
+- **Search keywords (!bangs).** Forty built-in keywords (`!yt`, `!gh`, `!w`, …) and your own entries, written to Chrome’s native `keywords` database. Chromify remembers the selected list in `~/.config/chromify/profile-state.json`; if keywords disappear, the card reports how many and restores them in one click.
+- **Optional background check.** An off-by-default LaunchAgent compares the saved keywords with Chrome every six hours, sends one macOS notification per new discrepancy and exits. No tray icon, no window.
+- **Reset.** Removes Chromify’s policy keys, search keywords and LaunchAgent, and restores the native Chrome icon.
 
-Every switch and card has a `?` tooltip in English and Russian. The interface follows the macOS locale and can be switched instantly between EN and RU.
+Every setting has an English and Russian `?` tooltip. The interface follows the macOS locale and switches between EN and RU instantly.
 
-## Safety model
+## Install
 
-- Policies live in the user domain `com.google.Chrome` and are applied on the next Chrome launch. Chrome labels local keys from `com.google.Chrome.plist` as “Managed by your organization”; this is normal for any local policy, involves no server or remote access, and “Reset All” removes it completely.
-- Before the first change Chromify backs up the policy domain to `~/.config/chromify/backup.plist`, and Chrome’s `Web Data` database to `~/.config/chromify/Web Data.bak`.
-- Search keywords are written only while Chrome is closed. If Chrome is running, applying is blocked and the UI asks you to quit or restart it. One-click restore quits Chrome gracefully, waits up to 10 seconds without ever sending `SIGKILL`, and leaves the database untouched if Chrome does not close.
-- The selected bangs and policies are stored in `~/.config/chromify/profile-state.json`. Status and background comparisons always read a temporary copy of `Web Data` (with its `-wal`/`-shm` sidecars), so they are safe while Chrome is open.
-- The active profile is read from `Local State` (`last_used`, then `last_active_profiles`, then `info_cache`) and both bangs and cache operate on it instead of a hardcoded `Default`.
-- Chromify rows in `keywords` use the Chrome 158 schema (`keyword`, `is_active=1`, `safe_for_autoreplace=0`, a valid URL and `short_name`, a UUID `sync_guid`) and are marked with `originating_url='chromify://bang'`. A keyword you created yourself is never overwritten, and reset removes only Chromify rows.
-- Icon changes request administrator rights only after the normal write is refused by macOS App Management; no policy or signature inside the bundle is altered.
-- Cache cleanup is limited to the categories above and is blocked while Chrome is running.
-- No network requests, analytics or telemetry. The optional 6-hour LaunchAgent is the only background process and is off by default; “Reset All” unloads and removes it.
+1. Open `Chromify-macOS-AppleSilicon.dmg` and drag **Chromify** to **Applications**.
+2. Remove the quarantine flag from the ad-hoc build:
 
-## Requirements
+   ```bash
+   xattr -cr /Applications/Chromify.app
+   ```
 
-- macOS 12 or newer (Apple Silicon build)
-- Google Chrome installed in `/Applications`
-- For development: Node.js 20+, Rust (stable) and Xcode Command Line Tools
+3. Open Chromify. macOS may still ask you to confirm the first launch.
 
-## Development
+Chromify is not notarized. The build is signed ad hoc (`codesign -s -`), so Gatekeeper will not treat it like a Mac App Store app.
+
+## Limitations
+
+- **Apple Silicon only.** The published DMG is an `arm64` build; there is no Intel or universal binary.
+- **“Managed by your organization.”** Local policies in `com.google.Chrome` make Chrome show this notice. It is expected for any local policy, involves no server or remote management, and disappears after **Reset All**.
+- **Icon permissions.** Replacing Chrome’s icon depends on macOS App Management. The normal write may be blocked; Chromify then asks for administrator access, and if that is refused it offers the manual Get Info fallback. Quit Chrome fully with **Cmd + Q** before applying or restoring the icon, then open it again.
+- **Chrome Sync.** The optional “Stop Sync from overwriting preferences” switch excludes only the Preferences data type. It does not disable Sync, and bookmarks, passwords and tabs keep syncing. Chromify never sets `SyncDisabled`.
+- **Background check.** The optional LaunchAgent is off by default, runs every six hours from a fixed `/Applications/Chromify.app` path and is not yet proven over long periods. It sends at most one notification for the same set of missing keywords.
+- **Chrome must be closed for writes.** Applying or resetting keywords and cleaning cache is blocked while Chrome runs. One-click restore quits Chrome gracefully, waits up to 10 seconds and never sends `SIGKILL`; if Chrome does not close, the database is left untouched. Policy changes apply on the next Chrome launch.
+- **Chrome versions vary.** The policy set is tested against Chrome 158. Google can add, rename or drop policies in other versions.
+- **No network.** Chromify makes no network requests and has no analytics or telemetry.
+
+## Build from source
+
+Requirements: macOS 12+, Node.js 20+, stable Rust, Xcode Command Line Tools and Google Chrome in `/Applications`.
 
 ```bash
 npm install
-npm test              # builds the frontend and runs the Node test suite
-cd src-tauri && cargo test
-npx tauri dev         # run the desktop app
-```
-
-Build the release app and DMG:
-
-```bash
+npm test
+cd src-tauri && cargo test && cd ..
 npx tauri build
 ```
 
-The unsigned local build is signed ad hoc. To use a local signing identity, change `bundle.macOS.signingIdentity` in `src-tauri/tauri.conf.json`.
+The app is written to `src-tauri/target/release/bundle/macos/Chromify.app` and the DMG to `src-tauri/target/release/bundle/dmg/`. The frontend can be rebuilt alone with `npm run build`; `npx tauri dev` starts a development window.
 
-### Test hooks
-
-Some ignored Rust tests run against isolated copies instead of your real profile:
+Some ignored Rust tests run against copies of a real profile. Useful variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `CHROMIFY_CHROME_APP` | Bundle used by the live icon test |
-| `CHROMIFY_CHROME_ROOT` | Chrome user-data root for policy/bangs live tests |
+| `CHROMIFY_CHROME_ROOT` | Chrome user-data root for policy/bangs tests |
 | `CHROMIFY_CONFIG_DIR` | Isolated Chromify config folder |
+| `CHROMIFY_CHROME_APP` | Bundle used by the live icon test |
 | `CHROMIFY_LIVE_ROOT` | Profile copy used by the live cache test |
 | `CHROMIFY_NO_ADMIN` | Skips the administrator prompt in icon tests |
 
-Example:
+## Rollback
 
-```bash
-CHROMIFY_CHROME_ROOT=/tmp/chromify-test-profile \
-CHROMIFY_CONFIG_DIR=/tmp/chromify-test-config \
-cargo test live_bangs_roundtrip -- --ignored --nocapture
-```
+Use **Reset All** in Chromify. It removes every policy key Chromify added, deletes only its own keyword rows, unloads and removes the LaunchAgent, and restores the native Chrome icon.
+
+Before the first policy change Chromify saves a backup to `~/.config/chromify/backup.plist`; before editing keywords it keeps `~/.config/chromify/Web Data.bak`. To remove the app completely, run Reset All, quit Chromify, delete `/Applications/Chromify.app` and optionally delete `~/.config/chromify`.
 
 ## Project layout
 
 ```
-src/                     frontend (TypeScript, CSS, EN/RU dictionaries)
-src-tauri/src/icon.rs    squircle rendering, native icon apply/restore
+src/                     TypeScript frontend and EN/RU dictionaries
+src-tauri/src/icon.rs    squircle rendering and native icon apply/restore
 src-tauri/src/policies.rs policies, backup and reset
 src-tauri/src/bangs.rs   built-in/custom keywords and SQLite writes
-src-tauri/src/profile.rs active Chrome profile detection from Local State
-src-tauri/src/cache.rs   profile scan and safe cache cleanup
-src-tauri/src/chrome.rs  Chrome status, restart, graceful quit/relaunch
+src-tauri/src/profile.rs active Chrome profile detection
+src-tauri/src/cache.rs   profile scan and cache cleanup
+src-tauri/src/chrome.rs  Chrome status, restart, graceful quit and launch
 src-tauri/src/state.rs   local snapshot and background-check state
 src-tauri/src/sync_agent.rs optional LaunchAgent and --check-sync
-docs/PROGRESS.md         detailed stage-by-stage engineering log
+docs/PROGRESS.md         engineering log
 ```
 
-## Current build
-
-- `Chromify.app` — macOS Apple Silicon, ad-hoc signed (`codesign -s -`)
-- `Chromify-macOS-AppleSilicon.dmg` — SHA-256 `2c95fe56ddbe98f62f68fc3c1e4c7649dbc08964f4b67c7760d914efb9439796`
-- `docs/screenshots/stage-4-en.png`, `docs/screenshots/stage-4-ru.png`
-
 Chromify is an independent local tool and is not affiliated with Google.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ---
 
 # Chromify (по-русски)
 
-Небольшая нативная утилита для macOS, которая делает Google Chrome тише — без расширений, аккаунтов и постоянно работающего демона. Написана на Tauri 2 с собственным интерфейсом на TypeScript/HTML/CSS. Окно можно перетаскивать за шапку.
+Тихая локальная панель управления Google Chrome для macOS.
 
-![Chromify — «ИИ в Chrome» и «Поисковики и !бэнги»](docs/screenshots/stage-4-ru.png)
+![Chromify — настройки и поисковые ключи](docs/screenshots/stage-8-ru.png)
 
 ## Что умеет
 
-- **Иконка Chrome** — перетащите PNG, JPG, WebP или ICNS, посмотрите предпросмотр в виде macOS-сквиркла и примените. Chromify записывает ресурс `Icon\r` и флаг кастомной иконки Finder; если macOS App Management блокирует запись, он повторяет её через запрос прав администратора, и только при отказе предлагает «Скопировать squircle и открыть Cmd + I». «Вернуть родную» удаляет `Icon\r` и снимает флаг. Подпись bundle и `app.icns` не меняются.
-- **Интерфейс и элементы браузера** — отключает Google Lens и промо.
-- **Приватность, скорость и батарея** — фоновая работа, телеметрия и небезопасный HTTP. Дополнительный переключатель не даёт Chrome Sync перезаписывать тип данных «Настройки»; `SyncDisabled` при этом не выставляется.
-- **ИИ в Chrome** — восемь независимых переключателей, все выключены по умолчанию: кнопка «Режим ИИ», Gemini, локальная модель, «Помогите написать», ИИ-поиск по истории, сравнение вкладок, генерация тем и ИИ в DevTools. Chromify не ставит общий `GenAiDefaultSettings`, поэтому неотмеченные функции остаются как были.
-- **Поисковики и !бэнги** — список из 40 готовых ключей (`!yt`, `!gh`, `!w`, …) с поиском и своими записями. Выбранные ключи записываются в родную SQLite-таблицу Chrome `keywords` в определённом активном профиле, поэтому в адресной строке работает `!yt Tab запрос`. Расширение не нужно. Chromify запоминает выбранный список и включённые политики в `~/.config/chromify/profile-state.json`. Если ключи позже пропали, карточка показывает их число и кнопка «Закрыть Chrome и восстановить» возвращает их в один клик.
-- **Опциональная фоновая проверка** — выключенный по умолчанию LaunchAgent раз в 6 часов сверяет сохранённый список с Chrome. Он запускает `chromify --check-sync`, отправляет не больше одного уведомления macOS на одно и то же расхождение и сразу выходит; значка в трее и окна нет.
-- **Очистка кэша** — показывает реальные размеры профилей, имя активного профиля и удаляет только кэш браузера/медиа и Service Worker. Cookies, закладки, история, пароли и расширения не затрагиваются.
-- **Сброс** — возвращает каждую изменённую политику, удаляет только ключи Chromify и восстанавливает родную иконку.
+- **Политики Chrome.** Четырнадцать независимых переключателей для интерфейса, приватности и ИИ. По умолчанию всё выключено, поэтому свежая установка ничего не меняет. Функции ИИ отключаются по одной; общий `GenAiDefaultSettings` Chromify не выставляет.
+- **Иконка Chrome.** Перетащите PNG, JPG, WebP или ICNS, посмотрите сквиркл и примените. «Вернуть родную» удаляет кастомную иконку. Если macOS блокирует запись, Chromify предлагает запрос прав администратора и ручной вариант через Finder.
+- **Очистка кэша.** Показывает активный профиль и удаляет кэш браузера/медиа и Service Worker. Cookies, история, закладки, пароли и расширения не затрагиваются.
+- **Поисковые ключи (!бэнги).** Сорок готовых ключей (`!yt`, `!gh`, `!w`, …) и свои записи, которые пишутся в родную базу Chrome `keywords`. Выбранный список запоминается в `~/.config/chromify/profile-state.json`; если ключи пропали, карточка показывает их число и восстанавливает в один клик.
+- **Опциональная фоновая проверка.** Выключенный по умолчанию LaunchAgent раз в шесть часов сверяет сохранённые ключи с Chrome, отправляет одно уведомление macOS на новое расхождение и выходит. Без значка в трее и без окна.
+- **Сброс.** Удаляет ключи политик Chromify, его поисковые ключи и LaunchAgent, а также возвращает родную иконку Chrome.
 
-У каждой карточки и переключателя есть подсказка `?` на английском и русском. Язык определяется по локали macOS и переключается мгновенно.
+У каждой настройки есть подсказка `?` на английском и русском. Язык интерфейса следует локали macOS и переключается между EN и RU мгновенно.
 
-## Модель безопасности
+## Установка
 
-- Политики хранятся в пользовательском домене `com.google.Chrome` и применяются при следующем запуске Chrome. Локальные ключи из `com.google.Chrome.plist` Chrome помечает как «Управляется вашей организацией» — это нормально для любой локальной политики, не требует сервера и удалённого доступа, а «Сбросить всё» полностью убирает пометку.
-- Перед первым изменением Chromify сохраняет домен политик в `~/.config/chromify/backup.plist`, а базу `Web Data` — в `~/.config/chromify/Web Data.bak`.
-- Ключи поисковиков пишутся только при закрытом Chrome. Если браузер запущен, запись блокируется, а интерфейс предлагает закрыть или перезапустить его. Восстановление в один клик мягко закрывает Chrome, ждёт до 10 секунд и никогда не посылает `SIGKILL`; если Chrome не закрылся, база остаётся нетронутой.
-- Выбранные бэнги и политики хранятся в `~/.config/chromify/profile-state.json`. Статус и фоновая сверка всегда читают временную копию `Web Data` (вместе с `-wal`/`-shm`), поэтому безопасны при открытом Chrome.
-- Активный профиль читается из `Local State` (`last_used`, затем `last_active_profiles`, затем `info_cache`); бэнги и кэш работают с ним, а не с жёстко заданным `Default`.
-- Строки Chromify в `keywords` используют схему Chrome 158 (`keyword`, `is_active=1`, `safe_for_autoreplace=0`, корректные URL и `short_name`, UUID в `sync_guid`) и помечаются `originating_url='chromify://bang'`. Созданный вами ключ никогда не перезаписывается, а сброс удаляет только строки Chromify.
-- Права администратора запрашиваются только после того, как обычную запись иконки блокирует macOS App Management; политики и подпись внутри bundle не меняются.
-- Очистка кэша ограничена перечисленными категориями и блокируется при запущенном Chrome.
-- Никаких сетевых запросов, аналитики и телеметрии. Единственный фоновый процесс — опциональный LaunchAgent с проверкой раз в 6 часов; по умолчанию он выключен, а «Сбросить всё» выгружает и удаляет его.
+1. Откройте `Chromify-macOS-AppleSilicon.dmg` и перетащите **Chromify** в **Applications**.
+2. Снимите карантин с ad-hoc сборки:
 
-## Требования
+   ```bash
+   xattr -cr /Applications/Chromify.app
+   ```
 
-- macOS 12 или новее (сборка для Apple Silicon)
-- Google Chrome в `/Applications`
-- Для разработки: Node.js 20+, Rust (stable) и Xcode Command Line Tools
+3. Запустите Chromify. macOS всё равно может попросить подтвердить первый запуск.
 
-## Разработка
+Приложение не нотаризовано. Сборка подписана ad hoc (`codesign -s -`), поэтому Gatekeeper не считает её приложением из Mac App Store.
+
+## Ограничения
+
+- **Только Apple Silicon.** Опубликованный DMG — сборка `arm64`; Intel и universal-бинарника нет.
+- **«Управляется вашей организацией».** Из-за локальных политик в `com.google.Chrome` Chrome показывает эту плашку. Так бывает с любой локальной политикой: сервера и удалённого управления здесь нет, а после **«Сбросить всё»** плашка исчезает.
+- **Права на иконку.** Замена иконки Chrome зависит от macOS App Management. Обычная запись может быть заблокирована; тогда Chromify запрашивает права администратора, а при отказе предлагает ручной вариант через «Информацию» Finder. Перед сменой или возвратом иконки полностью закройте Chrome через **Cmd + Q**, затем откройте снова.
+- **Chrome Sync.** Необязательный переключатель «Не давать Sync перезаписывать настройки» исключает только тип данных «Настройки». Он не отключает Sync: закладки, пароли и вкладки синхронизируются дальше. `SyncDisabled` Chromify не выставляет.
+- **Фоновая проверка.** Опциональный LaunchAgent выключен по умолчанию, запускается раз в шесть часов по фиксированному пути `/Applications/Chromify.app` и ещё не проверен на длинной дистанции. На один и тот же набор пропавших ключей приходит не больше одного уведомления.
+- **Chrome должен быть закрыт для записи.** Применение и сброс ключей, а также очистка кэша блокируются при запущенном Chrome. Восстановление в один клик мягко закрывает Chrome, ждёт до 10 секунд и никогда не посылает `SIGKILL`; если Chrome не закрылся, база остаётся нетронутой. Политики применяются при следующем запуске Chrome.
+- **Версии Chrome различаются.** Набор политик проверен на Chrome 158. Google может добавлять, переименовывать и убирать политики в других версиях.
+- **Без сети.** Chromify не делает сетевых запросов, не собирает аналитику и телеметрию.
+
+## Сборка из исходников
+
+Нужны macOS 12+, Node.js 20+, стабильный Rust, Xcode Command Line Tools и Google Chrome в `/Applications`.
 
 ```bash
 npm install
-npm test              # сборка фронтенда и тесты Node
-cd src-tauri && cargo test
-npx tauri dev         # запуск приложения
-```
-
-Релизная сборка приложения и DMG:
-
-```bash
+npm test
+cd src-tauri && cargo test && cd ..
 npx tauri build
 ```
 
-Локальная сборка подписывается ad hoc. Для своего сертификата измените `bundle.macOS.signingIdentity` в `src-tauri/tauri.conf.json`.
+Приложение появится в `src-tauri/target/release/bundle/macos/Chromify.app`, DMG — в `src-tauri/target/release/bundle/dmg/`. Только фронтенд пересобирается командой `npm run build`; `npx tauri dev` запускает окно разработки.
 
-### Тестовые переменные
-
-Часть игнорируемых Rust-тестов работает на изолированных копиях, а не на вашем профиле:
+Часть игнорируемых Rust-тестов работает на копиях реального профиля. Полезные переменные:
 
 | Переменная | Назначение |
 | --- | --- |
-| `CHROMIFY_CHROME_APP` | Bundle для живого теста иконки |
 | `CHROMIFY_CHROME_ROOT` | Корень данных Chrome для тестов политик и бэнгов |
 | `CHROMIFY_CONFIG_DIR` | Отдельная папка конфигурации Chromify |
+| `CHROMIFY_CHROME_APP` | Bundle для живого теста иконки |
 | `CHROMIFY_LIVE_ROOT` | Копия профиля для живого теста кэша |
 | `CHROMIFY_NO_ADMIN` | Пропускает запрос прав администратора в тестах иконки |
 
-Пример:
+## Откат
 
-```bash
-CHROMIFY_CHROME_ROOT=/tmp/chromify-test-profile \
-CHROMIFY_CONFIG_DIR=/tmp/chromify-test-config \
-cargo test live_bangs_roundtrip -- --ignored --nocapture
-```
+Нажмите **«Сбросить всё»** в Chromify. Приложение удалит все добавленные им ключи политик, только свои строки поисковых ключей, выгрузит и удалит LaunchAgent и вернёт родную иконку Chrome.
+
+Перед первым изменением политик Chromify сохраняет резервную копию в `~/.config/chromify/backup.plist`; перед правкой ключей — `~/.config/chromify/Web Data.bak`. Чтобы удалить приложение полностью, нажмите «Сбросить всё», закройте Chromify, удалите `/Applications/Chromify.app` и при желании `~/.config/chromify`.
 
 ## Структура проекта
 
 ```
-src/                     фронтенд (TypeScript, CSS, словари EN/RU)
+src/                     фронтенд на TypeScript и словари EN/RU
 src-tauri/src/icon.rs    отрисовка сквиркла, установка и возврат иконки
-src-tauri/src/policies.rs политики, бекап и сброс
+src-tauri/src/policies.rs политики, резервная копия и сброс
 src-tauri/src/bangs.rs   встроенные и свои ключи, запись в SQLite
-src-tauri/src/profile.rs определение активного профиля Chrome из Local State
-src-tauri/src/cache.rs   сканирование профилей и безопасная очистка
+src-tauri/src/profile.rs определение активного профиля Chrome
+src-tauri/src/cache.rs   сканирование профилей и очистка кэша
 src-tauri/src/chrome.rs  статус Chrome, перезапуск, мягкое закрытие и запуск
 src-tauri/src/state.rs   локальный снимок и состояние фоновой проверки
 src-tauri/src/sync_agent.rs опциональный LaunchAgent и --check-sync
-docs/PROGRESS.md         подробный журнал этапов разработки
+docs/PROGRESS.md         журнал разработки
 ```
 
-## Текущая сборка
-
-- `Chromify.app` — macOS Apple Silicon, подпись ad hoc (`codesign -s -`)
-- `Chromify-macOS-AppleSilicon.dmg` — SHA-256 `2c95fe56ddbe98f62f68fc3c1e4c7649dbc08964f4b67c7760d914efb9439796`
-- `docs/screenshots/stage-4-en.png`, `docs/screenshots/stage-4-ru.png`
-
 Chromify — независимая локальная утилита, не связанная с Google.
+
+## Лицензия
+
+MIT. См. [LICENSE](LICENSE).
