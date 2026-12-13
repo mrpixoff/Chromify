@@ -2,7 +2,8 @@
 
 **English** · [Русский](#chromify-по-русски)
 
-A quiet, local control panel for Google Chrome on macOS.
+**A lightweight native macOS tweaker for Google Chrome to strip away AI clutter and customize the browser to your liking.**
+Chromify brings essential Chrome customization into one clean window: selectively turn off built-in AI features and interface clutter (Google Lens, promos), tighten privacy and save battery (HTTPS-Only, no background running, no telemetry), wipe gigabytes of Service Worker cache without touching passwords or bookmarks, set a custom Dock icon, and add quick `!bangs` (`!yt`, `!gh`, `!w`) straight to your native Chrome profile — using zero background RAM when closed.
 
 ![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square)
 ![Tauri 2 / Rust](https://img.shields.io/badge/Tauri%202-Rust-24C8DB?style=flat-square)
@@ -101,7 +102,8 @@ MIT. See [LICENSE](LICENSE).
 
 [English](#chromify) · **Русский**
 
-Тихая локальная панель управления Google Chrome для macOS.
+**Лёгкий нативный твикер для Google Chrome на macOS, с помощью которого можно убрать лишний ИИ-слоп и настроить браузер под себя.**
+Chromify объединяет главные настройки Chrome в одном чистом окне: можно выборочно отключить встроенные ИИ-функции и лишние элементы интерфейса (Google Lens, промо-подсказки), усилить приватность и сэкономить заряд батареи (HTTPS-Only, запрет фоновой работы и телеметрии), очистить гигабайты кэша Service Worker без потери паролей и закладок, поставить свою иконку в Dock и добавить быстрые `!бэнги` (`!yt`, `!gh`, `!ya`) прямо в родной профиль Chrome — приложение не висит в фоне и не тратит память после закрытия.
 
 <img src="docs/screenshots/stage-8-ru.png" width="420" alt="Chromify RU" />
 
