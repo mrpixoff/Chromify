@@ -1,12 +1,14 @@
 # Chromify
 
+**English** · [Русский](#chromify-по-русски)
+
 A quiet, local control panel for Google Chrome on macOS.
 
 ![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square)
 ![Tauri 2 / Rust](https://img.shields.io/badge/Tauri%202-Rust-24C8DB?style=flat-square)
 ![MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)
 
-![Chromify — settings and search keywords](docs/screenshots/stage-8-en.png)
+<img src="docs/screenshots/stage-8-en.png" width="420" alt="Chromify EN" />
 
 ## What it does
 
@@ -97,9 +99,11 @@ MIT. See [LICENSE](LICENSE).
 
 # Chromify (по-русски)
 
+[English](#chromify) · **Русский**
+
 Тихая локальная панель управления Google Chrome для macOS.
 
-![Chromify — настройки и поисковые ключи](docs/screenshots/stage-8-ru.png)
+<img src="docs/screenshots/stage-8-ru.png" width="420" alt="Chromify RU" />
 
 ## Что умеет
 
