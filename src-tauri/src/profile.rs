@@ -1,4 +1,6 @@
+use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +16,16 @@ impl ActiveProfile {
     pub fn path(&self, root: &Path) -> PathBuf {
         root.join(&self.dir)
     }
+}
+
+/// One entry of the profile picker. `dir` is the folder name Chrome uses on
+/// disk (`Default`, `Profile 1`, …); `name` is the human display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInfo {
+    pub dir: String,
+    pub name: String,
+    pub active: bool,
 }
 
 fn profile_dir_name(name: &str) -> bool {
@@ -68,10 +80,14 @@ fn display_name(value: &Value, dir: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn active_profile(root: &Path) -> ActiveProfile {
-    let local_state = fs::read_to_string(root.join("Local State"))
+fn read_local_state(root: &Path) -> Option<Value> {
+    fs::read_to_string(root.join("Local State"))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+}
+
+pub fn active_profile(root: &Path) -> ActiveProfile {
+    let local_state = read_local_state(root);
 
     let candidate = local_state.as_ref().and_then(candidate_dir);
     let dir = candidate
@@ -91,6 +107,109 @@ pub fn active_profile(root: &Path) -> ActiveProfile {
         .unwrap_or_else(|| dir.clone());
 
     ActiveProfile { dir, name }
+}
+
+/// Uses an explicitly selected profile when it exists, otherwise falls back to
+/// the profile Chrome used last. The directory name is validated so a caller
+/// can never escape the Chrome root.
+pub fn select(root: &Path, dir: Option<&str>) -> ActiveProfile {
+    let active = active_profile(root);
+    let Some(dir) = dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return active;
+    };
+    if !profile_dir_name(dir) || !root.join(dir).is_dir() {
+        return active;
+    }
+
+    let name = read_local_state(root)
+        .as_ref()
+        .and_then(|value| display_name(value, dir))
+        .unwrap_or_else(|| dir.to_string());
+    ActiveProfile {
+        dir: dir.to_string(),
+        name,
+    }
+}
+
+/// Lists every profile Chrome knows about in `Local State` (`info_cache`) plus
+/// any on-disk profile folder, so the picker also works before Chrome writes
+/// the cache. Sorted with `Default` first.
+pub fn profiles(root: &Path) -> Vec<ProfileInfo> {
+    let local_state = read_local_state(root);
+    let active_dir = active_profile(root).dir;
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+
+    if let Some(cache) = local_state
+        .as_ref()
+        .and_then(|value| value.get("profile"))
+        .and_then(|profile| profile.get("info_cache"))
+        .and_then(Value::as_object)
+    {
+        for dir in cache.keys() {
+            if !profile_dir_name(dir) {
+                continue;
+            }
+            let name = local_state
+                .as_ref()
+                .and_then(|value| display_name(value, dir))
+                .unwrap_or_else(|| dir.clone());
+            entries.insert(dir.clone(), name);
+        }
+    }
+
+    if let Ok(read) = fs::read_dir(root) {
+        for entry in read.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let dir = entry.file_name().to_string_lossy().into_owned();
+            if profile_dir_name(&dir) && !entries.contains_key(&dir) {
+                let name = local_state
+                    .as_ref()
+                    .and_then(|value| display_name(value, &dir))
+                    .unwrap_or_else(|| dir.clone());
+                entries.insert(dir, name);
+            }
+        }
+    }
+
+    let mut profiles: Vec<ProfileInfo> = entries
+        .into_iter()
+        .map(|(dir, name)| ProfileInfo {
+            active: dir == active_dir,
+            dir,
+            name,
+        })
+        .collect();
+
+    profiles.sort_by_key(|profile| {
+        let rank = if profile.dir == "Default" {
+            (0, 0)
+        } else if let Some(number) = profile.dir.strip_prefix("Profile ") {
+            (1, number.parse::<u32>().unwrap_or(u32::MAX))
+        } else {
+            (2, 0)
+        };
+        (rank, profile.dir.clone())
+    });
+    profiles
+}
+
+fn chrome_root() -> Result<PathBuf, String> {
+    if let Some(root) = std::env::var_os("CHROMIFY_CHROME_ROOT") {
+        return Ok(PathBuf::from(root));
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("Google")
+        .join("Chrome"))
+}
+
+#[tauri::command]
+pub fn profiles_list() -> Result<Vec<ProfileInfo>, String> {
+    Ok(profiles(&chrome_root()?))
 }
 
 #[cfg(test)]
@@ -179,6 +298,81 @@ mod tests {
         let profile = active_profile(&root);
         assert_eq!(profile.dir, "Default");
         assert_eq!(profile.name, "Mr.Пых");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profiles_come_from_info_cache_with_display_names_and_active_flag() {
+        let root = fixture("profiles");
+        local_state(
+            &root,
+            serde_json::json!({
+                "profile": {
+                    "last_used": "Profile 1",
+                    "info_cache": {
+                        "Profile 1": { "name": "Работа" },
+                        "Default": { "name": "Mr.Пых" }
+                    }
+                }
+            }),
+        );
+
+        let list = profiles(&root);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].dir, "Default");
+        assert_eq!(list[0].name, "Mr.Пых");
+        assert!(!list[0].active);
+        assert_eq!(list[1].dir, "Profile 1");
+        assert_eq!(list[1].name, "Работа");
+        assert!(list[1].active);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profiles_include_folders_missing_from_info_cache() {
+        let root = fixture("profiles-extra");
+        fs::create_dir_all(root.join("Profile 2")).unwrap();
+        local_state(
+            &root,
+            serde_json::json!({
+                "profile": { "info_cache": { "Default": { "name": "Main" } } }
+            }),
+        );
+
+        let list = profiles(&root);
+        assert_eq!(
+            list.iter().map(|profile| profile.dir.as_str()).collect::<Vec<_>>(),
+            vec!["Default", "Profile 1", "Profile 2"]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_uses_a_valid_folder_and_rejects_unknown_or_escaping_names() {
+        let root = fixture("select");
+        local_state(
+            &root,
+            serde_json::json!({
+                "profile": {
+                    "last_used": "Default",
+                    "info_cache": {
+                        "Default": { "name": "Mr.Пых" },
+                        "Profile 1": { "name": "Работа" }
+                    }
+                }
+            }),
+        );
+
+        let selected = select(&root, Some("Profile 1"));
+        assert_eq!(selected.dir, "Profile 1");
+        assert_eq!(selected.name, "Работа");
+
+        assert_eq!(select(&root, Some("Profile 9")).dir, "Default");
+        assert_eq!(select(&root, Some("../etc")).dir, "Default");
+        assert_eq!(select(&root, None).dir, "Default");
 
         let _ = fs::remove_dir_all(&root);
     }

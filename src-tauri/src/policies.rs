@@ -84,6 +84,24 @@ const TWEAKS: &[Tweak] = &[
         category: "privacy",
         keys: &[("HttpsOnlyMode", PolicyValue::Str("force_enabled"))],
     },
+    Tweak {
+        id: "webrtcLeak",
+        category: "privacy",
+        keys: &[(
+            "WebRtcIPHandling",
+            PolicyValue::Str("disable_non_proxied_udp"),
+        )],
+    },
+    Tweak {
+        id: "blockNotifications",
+        category: "privacy",
+        keys: &[("DefaultNotificationsSetting", PolicyValue::Int(2))],
+    },
+    Tweak {
+        id: "blockGeolocation",
+        category: "privacy",
+        keys: &[("DefaultGeolocationSetting", PolicyValue::Int(2))],
+    },
     // Sync can overwrite locally changed preferences. This disables only the
     // Preferences data type; SyncDisabled itself is never touched.
     Tweak {
@@ -469,6 +487,37 @@ mod tests {
         assert_eq!(loaded.as_dictionary(), Some(&dict));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_policies_write_the_exact_chrome_values() {
+        let mut dict = Dictionary::new();
+        apply_tweak(&mut dict, find_tweak("webrtcLeak").unwrap());
+        apply_tweak(&mut dict, find_tweak("blockNotifications").unwrap());
+        apply_tweak(&mut dict, find_tweak("blockGeolocation").unwrap());
+
+        assert_eq!(
+            dict.get("WebRtcIPHandling").and_then(Value::as_string),
+            Some("disable_non_proxied_udp")
+        );
+        assert_eq!(
+            dict.get("DefaultNotificationsSetting")
+                .and_then(Value::as_signed_integer),
+            Some(2)
+        );
+        assert_eq!(
+            dict.get("DefaultGeolocationSetting")
+                .and_then(Value::as_signed_integer),
+            Some(2)
+        );
+
+        // Each switch is independent and all start disabled.
+        for id in ["webrtcLeak", "blockNotifications", "blockGeolocation"] {
+            let tweak = find_tweak(id).unwrap();
+            assert_eq!(tweak.category, "privacy");
+            assert!(!tweak_enabled(&Dictionary::new(), tweak));
+            assert!(tweak_enabled(&dict, tweak));
+        }
     }
 
     #[test]

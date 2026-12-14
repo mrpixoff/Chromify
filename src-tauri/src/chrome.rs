@@ -1,12 +1,13 @@
 use serde::Serialize;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHROME_APP: &str = "/Applications/Google Chrome.app";
 const CHROME_BINARY: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const TEST_PROFILE: &str = "/tmp/chromify-test-profile";
+const EPHEMERAL_PREFIX: &str = "chromify-ephemeral";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -37,31 +38,63 @@ pub async fn restart_chrome() -> Result<ChromeStatus, String> {
 }
 
 #[tauri::command]
-pub async fn launch_test_profile() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        std::fs::create_dir_all(TEST_PROFILE)
-            .map_err(|error| format!("could not create test profile: {error}"))?;
+pub async fn launch_ephemeral_window() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(launch_ephemeral_blocking)
+        .await
+        .map_err(|error| format!("ephemeral window task failed: {error}"))?
+}
 
-        let status = Command::new("open")
-            .args([
-                "-na",
-                "Google Chrome",
-                "--args",
-                &format!("--user-data-dir={TEST_PROFILE}"),
-                "--no-first-run",
-                "--no-default-browser-check",
-            ])
-            .status()
-            .map_err(|error| format!("could not open Google Chrome: {error}"))?;
+fn ephemeral_dir(base: &Path, stamp: u128) -> PathBuf {
+    base.join(format!("{EPHEMERAL_PREFIX}-{stamp}"))
+}
 
-        if status.success() {
-            Ok(TEST_PROFILE.to_string())
-        } else {
-            Err("Google Chrome did not accept the test profile launch".to_string())
-        }
-    })
-    .await
-    .map_err(|error| format!("test profile task failed: {error}"))?
+fn ephemeral_args(dir: &Path) -> Vec<String> {
+    vec![
+        "-W".to_string(),
+        "-na".to_string(),
+        "Google Chrome".to_string(),
+        "--args".to_string(),
+        format!("--user-data-dir={}", dir.display()),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ]
+}
+
+/// Waits for Chrome to exit, then deletes the throwaway profile. Kept as a
+/// separate helper so cleanup can be tested without launching a browser.
+fn cleanup_when<F>(dir: PathBuf, wait: F)
+where
+    F: FnOnce(),
+{
+    wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn launch_ephemeral_blocking() -> Result<String, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let dir = ephemeral_dir(Path::new("/tmp"), stamp);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create the ephemeral profile: {error}"))?;
+
+    let mut child = Command::new("open")
+        .args(ephemeral_args(&dir))
+        .spawn()
+        .map_err(|error| {
+            let _ = fs::remove_dir_all(&dir);
+            format!("could not open Google Chrome: {error}")
+        })?;
+
+    let cleanup_dir = dir.clone();
+    thread::spawn(move || {
+        cleanup_when(cleanup_dir, move || {
+            let _ = child.wait();
+        });
+    });
+
+    Ok(dir.to_string_lossy().into_owned())
 }
 
 fn restart_chrome_blocking() -> Result<ChromeStatus, String> {
@@ -232,5 +265,42 @@ mod tests {
     fn wait_until_closed_times_out_and_reports_the_failure() {
         let error = wait_until_closed(Duration::from_millis(150), &|| true).unwrap_err();
         assert!(error.contains("did not close in time"));
+    }
+
+    #[test]
+    fn ephemeral_profile_uses_a_unique_tmp_folder_and_isolated_flags() {
+        let first = ephemeral_dir(Path::new("/tmp"), 1_700_000_000_000);
+        let second = ephemeral_dir(Path::new("/tmp"), 1_700_000_000_001);
+        assert_eq!(first, Path::new("/tmp/chromify-ephemeral-1700000000000"));
+        assert_ne!(first, second);
+
+        let args = ephemeral_args(&first);
+        assert_eq!(args[0], "-W");
+        assert_eq!(args[1], "-na");
+        assert_eq!(args[2], "Google Chrome");
+        assert_eq!(
+            args[4],
+            "--user-data-dir=/tmp/chromify-ephemeral-1700000000000"
+        );
+        assert!(args.contains(&"--no-first-run".to_string()));
+        assert!(args.contains(&"--no-default-browser-check".to_string()));
+    }
+
+    #[test]
+    fn cleanup_removes_the_folder_after_chrome_exits() {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-ephemeral-test-{}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(dir.is_dir());
+
+        let waited = std::cell::Cell::new(false);
+        cleanup_when(dir.clone(), || waited.set(true));
+
+        assert!(waited.get());
+        assert!(!dir.exists(), "the ephemeral folder must be removed");
+        let _ = fs::remove_dir_all(&base);
     }
 }

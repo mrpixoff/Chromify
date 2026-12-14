@@ -66,12 +66,54 @@ const ORIGIN_URL: &str = "chromify://bang";
 static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_FILE: &str = "bangs-managed.json";
 const CUSTOM_FILE: &str = "bangs-custom.json";
+const OVERRIDES_FILE: &str = "bangs-overrides.json";
 const WEB_DATA_BACKUP: &str = "Web Data.bak";
+const EXPORT_FORMAT: &str = "chromify.bangs";
+const EXPORT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CustomBang {
     id: String,
+    keyword: String,
+    name: String,
+    url: String,
+}
+
+/// Edits to a built-in bang. Kept separately from the hard-coded defaults so
+/// every built-in can be renamed, re-keyed or re-pointed without losing the
+/// immutable fallback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BangOverride {
+    id: String,
+    keyword: String,
+    name: String,
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+struct BangDef {
+    id: String,
+    keyword: String,
+    name: String,
+    url: String,
+    builtin: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BangBundle {
+    format: String,
+    version: u32,
+    bangs: Vec<BundleBang>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleBang {
+    #[serde(default)]
+    id: Option<String>,
     keyword: String,
     name: String,
     url: String,
@@ -192,8 +234,13 @@ fn chrome_running() -> bool {
     })
 }
 
+fn web_data_path_for(root: &Path, selected: &profile::ActiveProfile) -> PathBuf {
+    selected.path(root).join("Web Data")
+}
+
+#[cfg(test)]
 fn web_data_path(root: &Path) -> PathBuf {
-    profile::active_profile(root).path(root).join("Web Data")
+    web_data_path_for(root, &profile::active_profile(root))
 }
 
 /// Quotes a value for SQLite's single-quoted string syntax.
@@ -269,17 +316,25 @@ fn read_keywords_copy(db: &Path) -> Result<Vec<KeywordRow>, String> {
     result
 }
 
-fn missing_at(root: &Path, config: &Path) -> Vec<SnapshotBang> {
+fn missing_at_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> Vec<SnapshotBang> {
     let snapshot = state::load(config);
     if snapshot.bangs.is_empty() {
         return Vec::new();
     }
-    let existing = read_keywords_copy(&web_data_path(root)).unwrap_or_default();
+    let existing = read_keywords_copy(&web_data_path_for(root, selected)).unwrap_or_default();
     snapshot
         .bangs
         .into_iter()
         .filter(|bang| !existing.iter().any(|row| row.keyword == bang.keyword))
         .collect()
+}
+
+fn missing_at(root: &Path, config: &Path) -> Vec<SnapshotBang> {
+    missing_at_for(root, config, &profile::active_profile(root))
 }
 
 fn load_managed(config: &Path) -> Managed {
@@ -312,16 +367,88 @@ fn save_custom(config: &Path, custom: &[CustomBang]) -> Result<(), String> {
     fs::write(path, raw).map_err(|error| format!("Could not save custom search engines: {error}"))
 }
 
+fn load_overrides(config: &Path) -> Vec<BangOverride> {
+    let path = config.join(OVERRIDES_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_overrides(config: &Path, overrides: &[BangOverride]) -> Result<(), String> {
+    let path = config.join(OVERRIDES_FILE);
+    let raw = serde_json::to_string_pretty(overrides)
+        .map_err(|error| format!("Could not encode bang overrides: {error}"))?;
+    fs::write(path, raw).map_err(|error| format!("Could not save bang overrides: {error}"))
+}
+
+fn compose(overrides: &[BangOverride], custom: &[CustomBang]) -> Vec<BangDef> {
+    let mut bangs: Vec<BangDef> = BUILTINS
+        .iter()
+        .map(|item| {
+            let edited = overrides.iter().find(|entry| entry.id == item.id);
+            BangDef {
+                id: item.id.to_string(),
+                keyword: edited
+                    .map(|entry| entry.keyword.clone())
+                    .unwrap_or_else(|| item.keyword.to_string()),
+                name: edited
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|| item.name.to_string()),
+                url: edited
+                    .map(|entry| entry.url.clone())
+                    .unwrap_or_else(|| item.url.to_string()),
+                builtin: true,
+            }
+        })
+        .collect();
+
+    bangs.extend(custom.iter().map(|item| BangDef {
+        id: item.id.clone(),
+        keyword: item.keyword.clone(),
+        name: item.name.clone(),
+        url: item.url.clone(),
+        builtin: false,
+    }));
+    bangs
+}
+
+fn all_bangs(config: &Path) -> Vec<BangDef> {
+    compose(&load_overrides(config), &load_custom(config))
+}
+
+fn duplicate_keyword(bangs: &[BangDef]) -> Option<String> {
+    let mut keywords: Vec<&str> = bangs.iter().map(|bang| bang.keyword.as_str()).collect();
+    keywords.sort_unstable();
+    keywords
+        .windows(2)
+        .find(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0].to_string())
+}
+
+fn new_custom_id() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = GUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("custom-{stamp}-{counter}")
+}
+
 fn backup_available(config: &Path) -> bool {
     config.join(WEB_DATA_BACKUP).is_file()
 }
 
-fn ensure_backup(root: &Path, config: &Path) -> Result<(), String> {
+fn ensure_backup_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> Result<(), String> {
     let path = config.join(WEB_DATA_BACKUP);
     if path.is_file() {
         return Ok(());
     }
-    let source = web_data_path(root);
+    let source = web_data_path_for(root, selected);
     if !source.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
@@ -330,99 +457,91 @@ fn ensure_backup(root: &Path, config: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not back up Chrome's Web Data: {error}"))
 }
 
-fn status_at(root: &Path, config: &Path) -> BangsStatus {
-    let active = profile::active_profile(root);
-    let db = web_data_path(root);
+fn status_at_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> BangsStatus {
+    let db = web_data_path_for(root, selected);
     let existing = read_keywords_copy(&db).unwrap_or_default();
     let existing_keywords: Vec<&str> = existing.iter().map(|row| row.keyword.as_str()).collect();
     let managed = load_managed(config);
-    let missing = missing_at(root, config);
+    let missing = missing_at_for(root, config, selected);
 
-    let mut bangs: Vec<BangState> = BUILTINS
-        .iter()
-        .map(|item| BangState {
-            id: item.id.to_string(),
-            keyword: item.keyword.to_string(),
-            name: item.name.to_string(),
-            url: item.url.to_string(),
-            builtin: true,
-            selected: existing_keywords.iter().any(|keyword| *keyword == item.keyword),
+    let bangs: Vec<BangState> = all_bangs(config)
+        .into_iter()
+        .map(|bang| BangState {
+            selected: existing_keywords
+                .iter()
+                .any(|keyword| *keyword == bang.keyword),
+            id: bang.id,
+            keyword: bang.keyword,
+            name: bang.name,
+            url: bang.url,
+            builtin: bang.builtin,
         })
         .collect();
-
-    for custom in load_custom(config) {
-        bangs.push(BangState {
-            id: custom.id,
-            keyword: custom.keyword.clone(),
-            name: custom.name,
-            url: custom.url,
-            builtin: false,
-            selected: existing_keywords.iter().any(|keyword| *keyword == custom.keyword),
-        });
-    }
 
     BangsStatus {
         bangs,
         chrome_running: !isolated() && chrome_running(),
         backup_available: backup_available(config),
         managed_count: managed.rows.len(),
-        profile_name: active.name,
+        profile_name: selected.name.clone(),
         missing_keywords: missing.iter().map(|bang| bang.keyword.clone()).collect(),
         missing_count: missing.len(),
     }
 }
 
-fn resolve<'a>(id: &str, custom: &'a [CustomBang]) -> Option<(String, String, String)> {
-    if let Some(item) = BUILTINS.iter().find(|item| item.id == id) {
-        return Some((item.keyword.to_string(), item.name.to_string(), item.url.to_string()));
-    }
-    custom
-        .iter()
-        .find(|item| item.id == id)
-        .map(|item| (item.keyword.clone(), item.name.clone(), item.url.clone()))
+#[cfg(test)]
+fn status_at(root: &Path, config: &Path) -> BangsStatus {
+    status_at_for(root, config, &profile::active_profile(root))
 }
 
-fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, String> {
+fn resolve(config: &Path, id: &str) -> Option<BangDef> {
+    all_bangs(config).into_iter().find(|bang| bang.id == id)
+}
 
-    let db = web_data_path(root);
+fn apply_at_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    ids: &[String],
+) -> Result<BangsStatus, String> {
+    let db = web_data_path_for(root, selected);
     if !db.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
 
-    ensure_backup(root, config)?;
-    let custom = load_custom(config);
+    ensure_backup_for(root, config, selected)?;
     let existing = read_keywords(&db)?;
     let mut managed = load_managed(config);
     let stamp = now_filetime();
 
-    let desired: Vec<(String, String, String, String)> = ids
+    let desired: Vec<BangDef> = ids
         .iter()
-        .filter_map(|id| {
-            resolve(id, &custom).map(|(keyword, name, url)| {
-                (id.clone(), keyword, name, url)
-            })
-        })
+        .filter_map(|id| resolve(config, id))
         .collect();
 
     // Keywords that did not exist before are the only rows we may adopt into
     // the managed manifest; pre-existing user rows stay untouched.
     let newly_inserted: Vec<String> = desired
         .iter()
-        .map(|(_, keyword, _, _)| keyword.clone())
+        .map(|bang| bang.keyword.clone())
         .filter(|keyword| !existing.iter().any(|row| &row.keyword == keyword))
         .collect();
 
     let mut statements = String::from("BEGIN;\n");
 
-    for (_, keyword, name, url) in &desired {
-        if let Some(row) = existing.iter().find(|row| &row.keyword == keyword) {
+    for bang in &desired {
+        if let Some(row) = existing.iter().find(|row| row.keyword == bang.keyword) {
             // Only refresh rows Chromify already owns. A keyword the user made
             // by hand is left exactly as it is.
             if managed.rows.iter().any(|entry| entry.id == row.id) {
                 statements.push_str(&format!(
                     "UPDATE keywords SET short_name={}, url={}, originating_url={}, safe_for_autoreplace=0, is_active=1, last_modified={} WHERE id={};\n",
-                    sql_text(name),
-                    sql_text(url),
+                    sql_text(&bang.name),
+                    sql_text(&bang.url),
                     sql_text(ORIGIN_URL),
                     stamp,
                     row.id
@@ -433,9 +552,9 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
 
         statements.push_str(&format!(
             "INSERT INTO keywords (short_name, keyword, favicon_url, url, originating_url, safe_for_autoreplace, created_by_policy, is_active, last_modified, date_created, sync_guid) VALUES ({}, {}, '', {}, {}, 0, 0, 1, {}, {}, {});\n",
-            sql_text(name),
-            sql_text(keyword),
-            sql_text(url),
+            sql_text(&bang.name),
+            sql_text(&bang.keyword),
+            sql_text(&bang.url),
             sql_text(ORIGIN_URL),
             stamp,
             stamp,
@@ -445,7 +564,7 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
 
     // Drop Chromify rows that are no longer selected.
     managed.rows.retain(|entry| {
-        let keep = desired.iter().any(|(_, keyword, _, _)| *keyword == entry.keyword);
+        let keep = desired.iter().any(|bang| bang.keyword == entry.keyword);
         if !keep {
             statements.push_str(&format!(
                 "DELETE FROM keywords WHERE id={} AND originating_url={};\n",
@@ -477,21 +596,30 @@ fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, S
 
     let snapshot = desired
         .iter()
-        .map(|(id, keyword, name, url)| SnapshotBang {
-            id: id.clone(),
-            keyword: keyword.clone(),
-            name: name.clone(),
-            url: url.clone(),
-            builtin: BUILTINS.iter().any(|item| item.id == id),
+        .map(|bang| SnapshotBang {
+            id: bang.id.clone(),
+            keyword: bang.keyword.clone(),
+            name: bang.name.clone(),
+            url: bang.url.clone(),
+            builtin: bang.builtin,
         })
         .collect();
     let _ = state::update_bangs(config, snapshot);
 
-    Ok(status_at(root, config))
+    Ok(status_at_for(root, config, selected))
 }
 
-fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
-    let db = web_data_path(root);
+#[cfg(test)]
+fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, String> {
+    apply_at_for(root, config, &profile::active_profile(root), ids)
+}
+
+fn reset_at_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> Result<BangsStatus, String> {
+    let db = web_data_path_for(root, selected);
     if db.is_file() {
         let managed = load_managed(config);
         let mut statements = String::from("BEGIN;\n");
@@ -513,7 +641,12 @@ fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
     save_managed(config, &Managed::default())?;
     let _ = state::update_bangs(config, Vec::new());
     let _ = state::clear_sync_state(config);
-    Ok(status_at(root, config))
+    Ok(status_at_for(root, config, selected))
+}
+
+#[cfg(test)]
+fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
+    reset_at_for(root, config, &profile::active_profile(root))
 }
 
 fn normalize_keyword(short: &str) -> Result<String, String> {
@@ -531,72 +664,443 @@ fn normalize_keyword(short: &str) -> Result<String, String> {
     Ok(format!("!{bare}"))
 }
 
-#[tauri::command]
-pub fn bangs_status() -> Result<BangsStatus, String> {
-    Ok(status_at(&chrome_root()?, &config_dir()?))
-}
-
-#[tauri::command]
-pub fn bangs_add_custom(short_name: String, name: String, url: String) -> Result<BangsStatus, String> {
-    let keyword = normalize_keyword(&short_name)?;
-    let name = name.trim().to_string();
-    let url = url.trim().to_string();
+fn validate_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_string();
     if name.is_empty() {
         return Err("Enter a name for the search engine.".to_string());
     }
+    Ok(name)
+}
+
+fn validate_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim().to_string();
     if !url.contains("{searchTerms}") {
         return Err("The URL must contain {searchTerms}.".to_string());
     }
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("The URL must start with https:// or http://.".to_string());
     }
+    Ok(url)
+}
+
+#[tauri::command]
+pub fn bangs_status(profile_dir: Option<String>) -> Result<BangsStatus, String> {
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    Ok(status_at_for(&root, &config_dir()?, &selected))
+}
+
+#[tauri::command]
+pub fn bangs_add_custom(
+    short_name: String,
+    name: String,
+    url: String,
+    profile_dir: Option<String>,
+) -> Result<BangsStatus, String> {
+    let keyword = normalize_keyword(&short_name)?;
+    let name = validate_name(&name)?;
+    let url = validate_url(&url)?;
 
     let config = config_dir()?;
-    let mut custom = load_custom(&config);
-    if let Some(existing) = custom.iter().find(|item| item.keyword == keyword) {
+    let existing = all_bangs(&config);
+    if let Some(existing) = existing.iter().find(|item| item.keyword == keyword) {
         return Err(format!("“{}” is already in the list.", existing.keyword));
     }
-    let id = format!(
-        "custom-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
+    let mut custom = load_custom(&config);
     custom.push(CustomBang {
-        id,
+        id: new_custom_id(),
         keyword,
         name,
         url,
     });
     save_custom(&config, &custom)?;
-    Ok(status_at(&chrome_root()?, &config))
+
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    Ok(status_at_for(&root, &config, &selected))
 }
 
 #[tauri::command]
-pub fn bangs_apply(ids: Vec<String>) -> Result<BangsStatus, String> {
+pub fn bangs_apply(ids: Vec<String>, profile_dir: Option<String>) -> Result<BangsStatus, String> {
     if !isolated() && chrome_running() {
         return Err("Chrome is running. Quit it or use Restart, then try again.".to_string());
     }
-    apply_at(&chrome_root()?, &config_dir()?, &ids)
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    apply_at_for(&root, &config_dir()?, &selected, &ids)
 }
 
 #[tauri::command]
-pub fn bangs_reset() -> Result<BangsStatus, String> {
-    reset_at(&chrome_root()?, &config_dir()?)
+pub fn bangs_reset(profile_dir: Option<String>) -> Result<BangsStatus, String> {
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    reset_at_for(&root, &config_dir()?, &selected)
+}
+
+fn sync_edited_row(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    old_keyword: &str,
+    new: &BangDef,
+) -> Result<(), String> {
+    if !isolated() && chrome_running() {
+        return Ok(());
+    }
+    let db = web_data_path_for(root, selected);
+    if !db.is_file() {
+        return Ok(());
+    }
+    let mut managed = load_managed(config);
+    let Some(entry) = managed
+        .rows
+        .iter_mut()
+        .find(|entry| entry.keyword == old_keyword)
+    else {
+        return Ok(());
+    };
+    let stamp = now_filetime();
+    run_sql(
+        &db,
+        &format!(
+            "BEGIN;\nUPDATE keywords SET keyword={}, short_name={}, url={}, last_modified={} WHERE id={} AND originating_url={};\nCOMMIT;\n",
+            sql_text(&new.keyword),
+            sql_text(&new.name),
+            sql_text(&new.url),
+            stamp,
+            entry.id,
+            sql_text(ORIGIN_URL)
+        ),
+    )?;
+    entry.keyword = new.keyword.clone();
+    save_managed(config, &managed)
+}
+
+fn remove_managed_row(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    keyword: &str,
+) -> Result<(), String> {
+    if !isolated() && chrome_running() {
+        return Ok(());
+    }
+    let db = web_data_path_for(root, selected);
+    if !db.is_file() {
+        return Ok(());
+    }
+    let mut managed = load_managed(config);
+    let Some(index) = managed.rows.iter().position(|entry| entry.keyword == keyword) else {
+        return Ok(());
+    };
+    let entry = managed.rows[index].clone();
+    run_sql(
+        &db,
+        &format!(
+            "BEGIN;\nDELETE FROM keywords WHERE id={} AND originating_url={};\nCOMMIT;\n",
+            entry.id,
+            sql_text(ORIGIN_URL)
+        ),
+    )?;
+    managed.rows.remove(index);
+    save_managed(config, &managed)
+}
+
+fn edit_at(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    id: &str,
+    short_name: &str,
+    name: &str,
+    url: &str,
+) -> Result<BangsStatus, String> {
+    let keyword = normalize_keyword(short_name)?;
+    let name = validate_name(name)?;
+    let url = validate_url(url)?;
+
+    let bangs = all_bangs(config);
+    let target = bangs
+        .iter()
+        .find(|bang| bang.id == id)
+        .cloned()
+        .ok_or_else(|| format!("Unknown bang: {id}"))?;
+
+    if let Some(conflict) = bangs
+        .iter()
+        .find(|bang| bang.id != id && bang.keyword == keyword)
+    {
+        return Err(format!(
+            "“{keyword}” is already used by “{}”.",
+            conflict.name
+        ));
+    }
+
+    if target.builtin {
+        let mut overrides = load_overrides(config);
+        let edited = BangOverride {
+            id: id.to_string(),
+            keyword: keyword.clone(),
+            name: name.clone(),
+            url: url.clone(),
+        };
+        match overrides.iter_mut().find(|entry| entry.id == id) {
+            Some(entry) => *entry = edited,
+            None => overrides.push(edited),
+        }
+        save_overrides(config, &overrides)?;
+    } else {
+        let mut custom = load_custom(config);
+        let entry = custom
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| format!("Unknown custom bang: {id}"))?;
+        entry.keyword = keyword.clone();
+        entry.name = name.clone();
+        entry.url = url.clone();
+        save_custom(config, &custom)?;
+    }
+
+    let mut snapshot = state::load(config);
+    if let Some(entry) = snapshot.bangs.iter_mut().find(|entry| entry.id == id) {
+        entry.keyword = keyword.clone();
+        entry.name = name.clone();
+        entry.url = url.clone();
+        state::update_bangs(config, snapshot.bangs)?;
+    }
+
+    sync_edited_row(
+        root,
+        config,
+        selected,
+        &target.keyword,
+        &BangDef {
+            id: id.to_string(),
+            keyword,
+            name,
+            url,
+            builtin: target.builtin,
+        },
+    )?;
+
+    Ok(status_at_for(root, config, selected))
+}
+
+fn delete_custom_at(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    id: &str,
+) -> Result<BangsStatus, String> {
+    let mut custom = load_custom(config);
+    let index = custom
+        .iter()
+        .position(|entry| entry.id == id)
+        .ok_or_else(|| "Only custom bangs can be deleted.".to_string())?;
+    let removed = custom.remove(index);
+    save_custom(config, &custom)?;
+
+    let mut snapshot = state::load(config);
+    let before = snapshot.bangs.len();
+    snapshot.bangs.retain(|entry| entry.id != id);
+    if snapshot.bangs.len() != before {
+        state::update_bangs(config, snapshot.bangs)?;
+    }
+
+    remove_managed_row(root, config, selected, &removed.keyword)?;
+    Ok(status_at_for(root, config, selected))
+}
+
+fn export_at(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> Result<String, String> {
+    let status = status_at_for(root, config, selected);
+    let bangs: Vec<BundleBang> = status
+        .bangs
+        .into_iter()
+        .filter(|bang| bang.selected || !bang.builtin)
+        .map(|bang| BundleBang {
+            id: Some(bang.id),
+            keyword: bang.keyword,
+            name: bang.name,
+            url: bang.url,
+        })
+        .collect();
+
+    serde_json::to_string_pretty(&BangBundle {
+        format: EXPORT_FORMAT.to_string(),
+        version: EXPORT_VERSION,
+        bangs,
+    })
+    .map_err(|error| format!("Could not encode the bang export: {error}"))
+}
+
+fn import_at(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    raw: &str,
+) -> Result<BangsStatus, String> {
+    let bundle: BangBundle = serde_json::from_str(raw)
+        .map_err(|error| format!("The bang file is not valid JSON: {error}"))?;
+    if bundle.format != EXPORT_FORMAT {
+        return Err("Unsupported bang file format.".to_string());
+    }
+    if bundle.version != EXPORT_VERSION {
+        return Err(format!(
+            "Unsupported bang file version: {}.",
+            bundle.version
+        ));
+    }
+
+    let mut overrides = load_overrides(config);
+    let mut custom = load_custom(config);
+    let mut seen: Vec<String> = Vec::new();
+
+    for entry in bundle.bangs {
+        let keyword = normalize_keyword(&entry.keyword)?;
+        let name = validate_name(&entry.name)?;
+        let url = validate_url(&entry.url)?;
+        if seen.iter().any(|existing| existing == &keyword) {
+            return Err(format!("The bang file contains “{keyword}” twice."));
+        }
+        seen.push(keyword.clone());
+        let id = entry.id.unwrap_or_default();
+        let builtin = BUILTINS.iter().any(|item| item.id == id);
+
+        if builtin {
+            let edited = BangOverride {
+                id: id.clone(),
+                keyword,
+                name,
+                url,
+            };
+            match overrides.iter_mut().find(|item| item.id == id) {
+                Some(existing) => *existing = edited,
+                None => overrides.push(edited),
+            }
+            continue;
+        }
+
+        let index = custom
+            .iter()
+            .position(|item| !id.is_empty() && item.id == id)
+            .or_else(|| custom.iter().position(|item| item.keyword == keyword));
+        match index {
+            Some(index) => {
+                custom[index].keyword = keyword;
+                custom[index].name = name;
+                custom[index].url = url;
+            }
+            None => {
+                let id = if id.is_empty() {
+                    new_custom_id()
+                } else {
+                    id
+                };
+                custom.push(CustomBang {
+                    id,
+                    keyword,
+                    name,
+                    url,
+                });
+            }
+        }
+    }
+
+    let composed = compose(&overrides, &custom);
+    if let Some(keyword) = duplicate_keyword(&composed) {
+        return Err(format!("The bang file contains “{keyword}” twice."));
+    }
+
+    save_overrides(config, &overrides)?;
+    save_custom(config, &custom)?;
+
+    let mut snapshot = state::load(config);
+    let mut changed = false;
+    for entry in snapshot.bangs.iter_mut() {
+        if let Some(imported) = composed.iter().find(|bang| bang.id == entry.id) {
+            if entry.keyword != imported.keyword
+                || entry.name != imported.name
+                || entry.url != imported.url
+            {
+                entry.keyword = imported.keyword.clone();
+                entry.name = imported.name.clone();
+                entry.url = imported.url.clone();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        state::update_bangs(config, snapshot.bangs)?;
+    }
+
+    Ok(status_at_for(root, config, selected))
+}
+
+#[tauri::command]
+pub fn bangs_edit(
+    id: String,
+    short_name: String,
+    name: String,
+    url: String,
+    profile_dir: Option<String>,
+) -> Result<BangsStatus, String> {
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    edit_at(
+        &root,
+        &config_dir()?,
+        &selected,
+        &id,
+        &short_name,
+        &name,
+        &url,
+    )
+}
+
+#[tauri::command]
+pub fn bangs_delete_custom(
+    id: String,
+    profile_dir: Option<String>,
+) -> Result<BangsStatus, String> {
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    delete_custom_at(&root, &config_dir()?, &selected, &id)
+}
+
+#[tauri::command]
+pub fn bangs_export(profile_dir: Option<String>) -> Result<String, String> {
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    export_at(&root, &config_dir()?, &selected)
+}
+
+#[tauri::command]
+pub fn bangs_import(json: String, profile_dir: Option<String>) -> Result<BangsStatus, String> {
+    let root = chrome_root()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    import_at(&root, &config_dir()?, &selected, &json)
 }
 
 /// Inserts the snapshot bangs that are missing from Chrome's database. Runs
 /// only after Chrome is closed, so it writes to the real Web Data directly.
-fn restore_rows_at(root: &Path, config: &Path, missing: &[SnapshotBang]) -> Result<usize, String> {
+fn restore_rows_at_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    missing: &[SnapshotBang],
+) -> Result<usize, String> {
     if missing.is_empty() {
         return Ok(0);
     }
-    let db = web_data_path(root);
+    let db = web_data_path_for(root, selected);
     if !db.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
-    ensure_backup(root, config)?;
+    ensure_backup_for(root, config, selected)?;
     let existing = read_keywords(&db)?;
     let mut managed = load_managed(config);
     let stamp = now_filetime();
@@ -639,9 +1143,10 @@ fn restore_rows_at(root: &Path, config: &Path, missing: &[SnapshotBang]) -> Resu
 
 /// Quits Chrome if needed, waits without ever sending SIGKILL, then restores
 /// the missing bangs and reopens Chrome when it was running before.
-fn restore_missing_with_timeout<FR, FQ, FO>(
+fn restore_missing_with_timeout_for<FR, FQ, FO>(
     root: &Path,
     config: &Path,
+    selected: &profile::ActiveProfile,
     timeout: Duration,
     is_running: FR,
     quit: FQ,
@@ -658,8 +1163,8 @@ where
         crate::chrome::wait_until_closed(timeout, &is_running)?;
     }
 
-    let missing = missing_at(root, config);
-    let restored = restore_rows_at(root, config, &missing)?;
+    let missing = missing_at_for(root, config, selected);
+    let restored = restore_rows_at_for(root, config, selected, &missing)?;
     let _ = state::clear_sync_state(config);
 
     if was_running {
@@ -671,10 +1176,40 @@ where
     })
 }
 
-pub fn restore_missing() -> Result<RestoreOutcome, String> {
-    restore_missing_with_timeout(
-        &chrome_root()?,
-        &config_dir()?,
+#[cfg(test)]
+fn restore_missing_with_timeout<FR, FQ, FO>(
+    root: &Path,
+    config: &Path,
+    timeout: Duration,
+    is_running: FR,
+    quit: FQ,
+    open: FO,
+) -> Result<RestoreOutcome, String>
+where
+    FR: Fn() -> bool,
+    FQ: Fn(),
+    FO: Fn() -> Result<(), String>,
+{
+    restore_missing_with_timeout_for(
+        root,
+        config,
+        &profile::active_profile(root),
+        timeout,
+        is_running,
+        quit,
+        open,
+    )
+}
+
+fn restore_missing_for(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> Result<RestoreOutcome, String> {
+    restore_missing_with_timeout_for(
+        root,
+        config,
+        selected,
         Duration::from_secs(10),
         crate::chrome::is_running,
         crate::chrome::quit,
@@ -683,9 +1218,12 @@ pub fn restore_missing() -> Result<RestoreOutcome, String> {
 }
 
 #[tauri::command]
-pub fn bangs_restore_missing() -> Result<BangsStatus, String> {
-    restore_missing()?;
-    Ok(status_at(&chrome_root()?, &config_dir()?))
+pub fn bangs_restore_missing(profile_dir: Option<String>) -> Result<BangsStatus, String> {
+    let root = chrome_root()?;
+    let config = config_dir()?;
+    let selected = profile::select(&root, profile_dir.as_deref());
+    restore_missing_for(&root, &config, &selected)?;
+    Ok(status_at_for(&root, &config, &selected))
 }
 
 /// Missing snapshot bangs, read through a temporary copy of `Web Data`.
@@ -867,6 +1405,323 @@ mod tests {
     }
 
     #[test]
+    fn builtin_bang_can_be_rekeyed_and_renamed_without_losing_defaults() {
+        let (root, config) = temp_dirs("edit-builtin");
+        let selected = profile::active_profile(&root);
+
+        let status = edit_at(
+            &root,
+            &config,
+            &selected,
+            "ya",
+            "y",
+            "Яндекс поиск",
+            "https://yandex.ru/search/?text={searchTerms}",
+        )
+        .expect("edit");
+        let ya = status.bangs.iter().find(|bang| bang.id == "ya").unwrap();
+        assert_eq!(ya.keyword, "!y");
+        assert_eq!(ya.name, "Яндекс поиск");
+        assert!(ya.builtin);
+        assert!(!status.bangs.iter().any(|bang| bang.keyword == "!ya"));
+
+        // The override persists and applying uses the edited keyword.
+        let reloaded = all_bangs(&config);
+        assert_eq!(
+            reloaded.iter().find(|bang| bang.id == "ya").unwrap().keyword,
+            "!y"
+        );
+        apply_at(&root, &config, &["ya".to_string()]).unwrap();
+        let after = keywords(&root);
+        assert!(after.contains(&"!y".to_string()));
+        assert!(!after.contains(&"!ya".to_string()));
+
+        // Unedited built-ins keep their hard-coded defaults.
+        assert!(all_bangs(&config)
+            .iter()
+            .any(|bang| bang.id == "g" && bang.keyword == "!g"));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn editing_rejects_a_duplicate_keyword_and_invalid_fields() {
+        let (root, config) = temp_dirs("edit-conflict");
+        let selected = profile::active_profile(&root);
+
+        let duplicate = edit_at(
+            &root,
+            &config,
+            &selected,
+            "ya",
+            "!g",
+            "Яндекс",
+            "https://yandex.ru/search/?text={searchTerms}",
+        );
+        assert!(duplicate.unwrap_err().contains("already used"));
+
+        assert!(edit_at(
+            &root,
+            &config,
+            &selected,
+            "ya",
+            "!y",
+            "",
+            "https://yandex.ru/search/?text={searchTerms}"
+        )
+        .is_err());
+        assert!(edit_at(
+            &root,
+            &config,
+            &selected,
+            "ya",
+            "!y",
+            "Яндекс",
+            "https://yandex.ru/search/"
+        )
+        .is_err());
+        assert!(edit_at(
+            &root,
+            &config,
+            &selected,
+            "missing",
+            "!x",
+            "X",
+            "https://example.com/?q={searchTerms}"
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn custom_bang_can_be_edited_and_deleted_with_snapshot_updates() {
+        let (root, config) = temp_dirs("custom-edit");
+        let selected = profile::active_profile(&root);
+        save_custom(
+            &config,
+            &[CustomBang {
+                id: "custom-1".to_string(),
+                keyword: "!wiki".to_string(),
+                name: "My Wiki".to_string(),
+                url: "https://wiki.example/?q={searchTerms}".to_string(),
+            }],
+        )
+        .unwrap();
+        apply_at(&root, &config, &["custom-1".to_string()]).unwrap();
+
+        let status = edit_at(
+            &root,
+            &config,
+            &selected,
+            "custom-1",
+            "!w2",
+            "Wiki",
+            "https://wiki.example/search?q={searchTerms}",
+        )
+        .expect("edit custom");
+        let custom = status.bangs.iter().find(|bang| bang.id == "custom-1").unwrap();
+        assert_eq!(custom.keyword, "!w2");
+        assert!(!custom.builtin);
+        assert_eq!(
+            state::load(&config)
+                .bangs
+                .iter()
+                .find(|bang| bang.id == "custom-1")
+                .unwrap()
+                .keyword,
+            "!w2"
+        );
+
+        let status = delete_custom_at(&root, &config, &selected, "custom-1").unwrap();
+        assert!(!status.bangs.iter().any(|bang| bang.id == "custom-1"));
+        assert!(state::load(&config).bangs.is_empty());
+        assert!(delete_custom_at(&root, &config, &selected, "custom-1").is_err());
+        assert!(delete_custom_at(&root, &config, &selected, "yt").is_err());
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn export_contains_selected_and_custom_bangs_and_round_trips() {
+        let (root, config) = temp_dirs("export");
+        let selected = profile::active_profile(&root);
+        save_custom(
+            &config,
+            &[CustomBang {
+                id: "custom-1".to_string(),
+                keyword: "!mine".to_string(),
+                name: "Mine".to_string(),
+                url: "https://mine.example/?q={searchTerms}".to_string(),
+            }],
+        )
+        .unwrap();
+        apply_at(
+            &root,
+            &config,
+            &["yt".to_string(), "custom-1".to_string()],
+        )
+        .unwrap();
+
+        let export = export_at(&root, &config, &selected).expect("export");
+        let value: serde_json::Value = serde_json::from_str(&export).unwrap();
+        assert_eq!(value["format"], EXPORT_FORMAT);
+        assert_eq!(value["version"], EXPORT_VERSION);
+        let exported: Vec<&str> = value["bangs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bang| bang["keyword"].as_str().unwrap())
+            .collect();
+        assert!(exported.contains(&"!yt"));
+        assert!(exported.contains(&"!mine"));
+        assert!(!exported.contains(&"!gh"), "unselected bangs are not exported");
+
+        // Change the selection, then import the original set back.
+        edit_at(
+            &root,
+            &config,
+            &selected,
+            "yt",
+            "!tube",
+            "YouTube",
+            "https://www.youtube.com/results?search_query={searchTerms}",
+        )
+        .unwrap();
+        let status = import_at(&root, &config, &selected, &export).expect("import");
+        assert_eq!(
+            status.bangs.iter().find(|bang| bang.id == "yt").unwrap().keyword,
+            "!yt"
+        );
+        assert!(status.bangs.iter().any(|bang| bang.id == "custom-1"));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn import_validates_format_version_urls_and_duplicates() {
+        let (root, config) = temp_dirs("import-validation");
+        let selected = profile::active_profile(&root);
+        let wrap = |bangs: serde_json::Value| {
+            serde_json::json!({
+                "format": EXPORT_FORMAT,
+                "version": EXPORT_VERSION,
+                "bangs": bangs
+            })
+            .to_string()
+        };
+
+        assert!(import_at(&root, &config, &selected, "not json").is_err());
+        assert!(import_at(
+            &root,
+            &config,
+            &selected,
+            &serde_json::json!({"format": "other", "version": 1, "bangs": []}).to_string()
+        )
+        .is_err());
+        assert!(import_at(
+            &root,
+            &config,
+            &selected,
+            &serde_json::json!({"format": EXPORT_FORMAT, "version": 9, "bangs": []}).to_string()
+        )
+        .is_err());
+        assert!(import_at(
+            &root,
+            &config,
+            &selected,
+            &wrap(serde_json::json!([
+                {"keyword": "!x", "name": "X", "url": "https://example.com/?q=no-placeholder"}
+            ]))
+        )
+        .is_err());
+        assert!(import_at(
+            &root,
+            &config,
+            &selected,
+            &wrap(serde_json::json!([
+                {"keyword": "!x", "name": "X", "url": "ftp://example.com/?q={searchTerms}"}
+            ]))
+        )
+        .is_err());
+        assert!(import_at(
+            &root,
+            &config,
+            &selected,
+            &wrap(serde_json::json!([
+                {"keyword": "!x", "name": "X", "url": "https://example.com/?q={searchTerms}"},
+                {"keyword": "!x", "name": "Y", "url": "https://example.org/?q={searchTerms}"}
+            ]))
+        )
+        .is_err());
+
+        // A valid file imports a custom bang and overrides a built-in.
+        let status = import_at(
+            &root,
+            &config,
+            &selected,
+            &wrap(serde_json::json!([
+                {"id": "yt", "keyword": "!tube", "name": "Tube", "url": "https://www.youtube.com/results?search_query={searchTerms}"},
+                {"id": null, "keyword": "!mine", "name": "Mine", "url": "https://mine.example/?q={searchTerms}"}
+            ])),
+        )
+        .expect("valid import");
+        assert_eq!(
+            status.bangs.iter().find(|bang| bang.id == "yt").unwrap().keyword,
+            "!tube"
+        );
+        assert!(status
+            .bangs
+            .iter()
+            .any(|bang| !bang.builtin && bang.keyword == "!mine"));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn selected_profile_receives_bangs_instead_of_the_active_one() {
+        let (root, config) = temp_dirs("profile-select");
+        fs::create_dir_all(root.join("Profile 1")).unwrap();
+        let profile_db = web_data_path_for(
+            &root,
+            &profile::ActiveProfile {
+                dir: "Profile 1".to_string(),
+                name: "Работа".to_string(),
+            },
+        );
+        run_sql(&profile_db, SCHEMA).unwrap();
+        fs::write(
+            root.join("Local State"),
+            serde_json::json!({
+                "profile": {
+                    "last_used": "Default",
+                    "info_cache": {
+                        "Default": { "name": "Main" },
+                        "Profile 1": { "name": "Работа" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let selected = profile::select(&root, Some("Profile 1"));
+        assert_eq!(selected.dir, "Profile 1");
+        let status = apply_at_for(&root, &config, &selected, &["yt".to_string()]).unwrap();
+        assert_eq!(status.profile_name, "Работа");
+
+        let selected_keywords: Vec<String> = read_keywords(&profile_db)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.keyword)
+            .collect();
+        assert!(selected_keywords.contains(&"!yt".to_string()));
+        assert!(!keywords(&root).contains(&"!yt".to_string()));
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
     fn status_marks_pre_existing_user_keywords_as_selected() {
         let (root, config) = temp_dirs("preexisting");
         run_sql(
@@ -946,7 +1801,7 @@ mod tests {
     #[test]
     #[ignore = "leaves a keyword in the Chrome Web Data copy named by CHROMIFY_CHROME_ROOT"]
     fn live_apply_bangs_for_inspection() {
-        let status = bangs_apply(vec!["yt".to_string()]).expect("apply");
+        let status = bangs_apply(vec!["yt".to_string()], None).expect("apply");
         eprintln!(
             "applied !yt to profile {:?}; managed={}",
             status.profile_name, status.managed_count
@@ -967,13 +1822,13 @@ mod tests {
         assert!(db.is_file(), "Web Data not found at {}", db.display());
 
         eprintln!("before apply: {:?}", keywords(&root));
-        let applied = bangs_apply(vec!["yt".to_string(), "gh".to_string()]).expect("apply");
+        let applied = bangs_apply(vec!["yt".to_string(), "gh".to_string()], None).expect("apply");
         let after = keywords(&root);
         eprintln!("after apply: {:?} (managed {})", after, applied.managed_count);
         assert!(after.contains(&"!yt".to_string()));
         assert!(after.contains(&"!gh".to_string()));
 
-        let reset = bangs_reset().expect("reset");
+        let reset = bangs_reset(None).expect("reset");
         let cleared = keywords(&root);
         eprintln!("after reset: {:?} (managed {})", cleared, reset.managed_count);
         assert!(!cleared.contains(&"!yt".to_string()));

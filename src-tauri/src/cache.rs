@@ -29,6 +29,7 @@ fn chrome_root() -> Result<PathBuf, String> {
         .join("Chrome"))
 }
 
+#[cfg(test)]
 fn profile_dirs(root: &Path) -> Vec<PathBuf> {
     let mut profiles = Vec::new();
     if let Ok(entries) = fs::read_dir(root) {
@@ -74,6 +75,7 @@ fn category_bytes(profiles: &[PathBuf], subpaths: &[&str]) -> u64 {
 
 /// `root` is the Chrome data folder. Kept as a parameter so the cleaner can be
 /// unit-tested against a temporary directory.
+#[cfg(test)]
 fn scan_root(root: &Path) -> (usize, Vec<(&'static str, u64)>) {
     let profiles = profile_dirs(root);
     let categories = CATEGORIES
@@ -83,8 +85,7 @@ fn scan_root(root: &Path) -> (usize, Vec<(&'static str, u64)>) {
     (profiles.len(), categories)
 }
 
-fn clean_root(root: &Path, ids: &[String]) -> Result<(), String> {
-    let profiles = profile_dirs(root);
+fn clean_for_profiles(profiles: &[PathBuf], ids: &[String]) -> Result<(), String> {
     if profiles.is_empty() {
         return Ok(());
     }
@@ -93,7 +94,7 @@ fn clean_root(root: &Path, ids: &[String]) -> Result<(), String> {
         if !ids.iter().any(|selected| selected == id) {
             continue;
         }
-        for profile in &profiles {
+        for profile in profiles {
             for subpath in *subpaths {
                 let target = profile.join(subpath);
                 // Guard: only ever delete inside an existing profile directory.
@@ -110,6 +111,28 @@ fn clean_root(root: &Path, ids: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+fn clean_root(root: &Path, ids: &[String]) -> Result<(), String> {
+    clean_for_profiles(&profile_dirs(root), ids)
+}
+
+fn scan_selected(root: &Path, dir: &str) -> Vec<(&'static str, u64)> {
+    let profile = root.join(dir);
+    CATEGORIES
+        .iter()
+        .map(|(id, subpaths)| {
+            (
+                *id,
+                category_bytes(std::slice::from_ref(&profile), subpaths),
+            )
+        })
+        .collect()
+}
+
+fn clean_selected(root: &Path, dir: &str, ids: &[String]) -> Result<(), String> {
+    clean_for_profiles(&[root.join(dir)], ids)
 }
 
 fn chrome_running() -> bool {
@@ -144,11 +167,12 @@ pub struct CacheStatus {
 }
 
 #[tauri::command]
-pub fn cache_status() -> CacheStatus {
+pub fn cache_status(profile_dir: Option<String>) -> CacheStatus {
     let root = chrome_root().unwrap_or_default();
     let chrome_found = root.is_dir();
-    let active = profile::active_profile(&root);
-    let (profile_count, categories) = scan_root(&root);
+    let selected = profile::select(&root, profile_dir.as_deref());
+    let profile_count = profile::profiles(&root).len();
+    let categories = scan_selected(&root, &selected.dir);
     CacheStatus {
         chrome_found,
         profile_count,
@@ -160,12 +184,12 @@ pub fn cache_status() -> CacheStatus {
                 bytes,
             })
             .collect(),
-        profile_name: active.name,
+        profile_name: selected.name,
     }
 }
 
 #[tauri::command]
-pub fn clean_cache(ids: Vec<String>) -> Result<CacheStatus, String> {
+pub fn clean_cache(ids: Vec<String>, profile_dir: Option<String>) -> Result<CacheStatus, String> {
     // A custom root is a test/isolated profile; the user's main Chrome being
     // open must not block cleaning an unrelated folder.
     let isolated = std::env::var_os("CHROMIFY_CHROME_ROOT").is_some();
@@ -182,8 +206,9 @@ pub fn clean_cache(ids: Vec<String>) -> Result<CacheStatus, String> {
     }
 
     let root = chrome_root()?;
-    clean_root(&root, &allowed)?;
-    Ok(cache_status())
+    let selected = profile::select(&root, profile_dir.as_deref());
+    clean_selected(&root, &selected.dir, &allowed)?;
+    Ok(cache_status(Some(selected.dir)))
 }
 
 #[cfg(test)]

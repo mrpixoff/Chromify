@@ -1,8 +1,10 @@
 mod bangs;
 mod cache;
 mod chrome;
+mod google_agents;
 mod icon;
 mod locale;
+mod permissions;
 mod policies;
 mod profile;
 mod state;
@@ -15,21 +17,24 @@ struct ResetOutcome {
     icon_restored: bool,
     bangs_cleared: bool,
     agent_removed: bool,
+    google_agents_restored: bool,
 }
 
 #[tauri::command]
 fn reset_all() -> Result<ResetOutcome, String> {
     let agent_removed = sync_agent::remove().is_ok();
+    let google_agents_restored = google_agents::reset().is_ok();
     let policies = policies::reset_policies()?;
     // Restoring the icon and clearing bangs are best-effort: a missing Chrome
     // or profile must not block clearing policies.
     let icon_restored = icon::restore_icon().is_ok();
-    let bangs_cleared = bangs::bangs_reset().is_ok();
+    let bangs_cleared = bangs::bangs_reset(None).is_ok();
     Ok(ResetOutcome {
         policies,
         icon_restored,
         bangs_cleared,
         agent_removed,
+        google_agents_restored,
     })
 }
 
@@ -49,7 +54,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             chrome::chrome_status,
             chrome::restart_chrome,
-            chrome::launch_test_profile,
+            chrome::launch_ephemeral_window,
+            profile::profiles_list,
             icon::preview_icon,
             icon::icon_status,
             icon::dock_icons,
@@ -59,13 +65,22 @@ pub fn run() {
             policies::policies_status,
             policies::set_policy,
             policies::reset_policies,
+            google_agents::google_agents_status,
+            google_agents::set_google_agents,
             cache::cache_status,
             cache::clean_cache,
+            permissions::permissions_status,
+            permissions::permissions_revoke,
+            permissions::permissions_reset,
             bangs::bangs_status,
             bangs::bangs_add_custom,
             bangs::bangs_apply,
             bangs::bangs_reset,
             bangs::bangs_restore_missing,
+            bangs::bangs_edit,
+            bangs::bangs_delete_custom,
+            bangs::bangs_export,
+            bangs::bangs_import,
             sync_agent::sync_agent_status,
             sync_agent::set_sync_agent,
             reset_all,
@@ -117,7 +132,7 @@ mod live_tests {
     #[ignore = "writes to a Chrome Web Data copy and the real policy domain"]
     fn live_reset_all_clears_bangs() {
         assert!(std::env::var_os("CHROMIFY_CHROME_ROOT").is_some());
-        bangs::bangs_apply(vec!["yt".to_string()]).expect("apply bangs");
+        bangs::bangs_apply(vec!["yt".to_string()], None).expect("apply bangs");
         let before = keywords();
         eprintln!("before reset_all: {before}");
         assert!(before.contains("!yt"));

@@ -3,6 +3,37 @@ export interface ChromeStatus {
   version: string | null;
 }
 
+export interface ProfileInfo {
+  dir: string;
+  name: string;
+  active: boolean;
+}
+
+export interface PermissionEntry {
+  permission: string;
+  domain: string;
+  pattern: string;
+}
+
+export interface PermissionsStatus {
+  permissions: PermissionEntry[];
+  chromeRunning: boolean;
+  profileName: string;
+  backupAvailable: boolean;
+}
+
+export interface GoogleAgent {
+  label: string;
+  fileName: string;
+  active: boolean;
+}
+
+export interface GoogleAgentsStatus {
+  agents: GoogleAgent[];
+  activeCount: number;
+  disabledCount: number;
+}
+
 export interface IconPreview {
   dataUrl: string;
   fileName: string;
@@ -55,6 +86,7 @@ export interface ResetOutcome {
   iconRestored: boolean;
   bangsCleared: boolean;
   agentRemoved: boolean;
+  googleAgentsRestored: boolean;
 }
 
 export interface BangState {
@@ -121,9 +153,22 @@ export async function restartChrome(): Promise<ChromeStatus> {
   return invoke<ChromeStatus>("restart_chrome");
 }
 
+export async function launchEphemeralWindow(): Promise<string> {
+  if (!isTauri()) throw new Error("Ephemeral windows are available in the desktop app.");
+  return invoke<string>("launch_ephemeral_window");
+}
+
+/**
+ * Kept for the existing UI: the old “Test profile” button now opens the
+ * isolated one-off window whose folder is deleted when Chrome closes.
+ */
 export async function launchTestProfile(): Promise<string> {
-  if (!isTauri()) throw new Error("Test profiles are available in the desktop app.");
-  return invoke<string>("launch_test_profile");
+  return launchEphemeralWindow();
+}
+
+export async function getProfiles(): Promise<ProfileInfo[]> {
+  if (!isTauri()) return [];
+  return invoke<ProfileInfo[]>("profiles_list");
 }
 
 export async function getIconStatus(): Promise<IconStatus> {
@@ -174,16 +219,16 @@ export async function setPolicy(id: string, enabled: boolean): Promise<PolicySta
   return invoke<PolicyStatus>("set_policy", { id, enabled });
 }
 
-export async function getCacheStatus(): Promise<CacheStatus> {
+export async function getCacheStatus(profileDir?: string): Promise<CacheStatus> {
   if (!isTauri()) {
     return { chromeFound: false, profileCount: 0, running: false, categories: [], profileName: "" };
   }
-  return invoke<CacheStatus>("cache_status");
+  return invoke<CacheStatus>("cache_status", { profileDir });
 }
 
-export async function cleanCache(ids: string[]): Promise<CacheStatus> {
+export async function cleanCache(ids: string[], profileDir?: string): Promise<CacheStatus> {
   if (!isTauri()) throw new Error("Cache cleanup is available in the desktop app.");
-  return invoke<CacheStatus>("clean_cache", { ids });
+  return invoke<CacheStatus>("clean_cache", { ids, profileDir });
 }
 
 export async function resetAll(): Promise<ResetOutcome> {
@@ -191,7 +236,7 @@ export async function resetAll(): Promise<ResetOutcome> {
   return invoke<ResetOutcome>("reset_all");
 }
 
-export async function getBangs(): Promise<BangsStatus> {
+export async function getBangs(profileDir?: string): Promise<BangsStatus> {
   if (!isTauri()) {
     return {
       bangs: [],
@@ -203,31 +248,94 @@ export async function getBangs(): Promise<BangsStatus> {
       missingKeywords: [],
     };
   }
-  return invoke<BangsStatus>("bangs_status");
+  return invoke<BangsStatus>("bangs_status", { profileDir });
 }
 
 export async function addBang(
   shortName: string,
   name: string,
   url: string,
+  profileDir?: string,
 ): Promise<BangsStatus> {
   if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
-  return invoke<BangsStatus>("bangs_add_custom", { shortName, name, url });
+  return invoke<BangsStatus>("bangs_add_custom", { shortName, name, url, profileDir });
 }
 
-export async function applyBangs(ids: string[]): Promise<BangsStatus> {
+export async function applyBangs(ids: string[], profileDir?: string): Promise<BangsStatus> {
   if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
-  return invoke<BangsStatus>("bangs_apply", { ids });
+  return invoke<BangsStatus>("bangs_apply", { ids, profileDir });
 }
 
-export async function resetBangs(): Promise<BangsStatus> {
+export async function resetBangs(profileDir?: string): Promise<BangsStatus> {
   if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
-  return invoke<BangsStatus>("bangs_reset");
+  return invoke<BangsStatus>("bangs_reset", { profileDir });
 }
 
-export async function restoreMissingBangs(): Promise<BangsStatus> {
+export async function restoreMissingBangs(profileDir?: string): Promise<BangsStatus> {
   if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
-  return invoke<BangsStatus>("bangs_restore_missing");
+  return invoke<BangsStatus>("bangs_restore_missing", { profileDir });
+}
+
+export async function editBang(
+  id: string,
+  shortName: string,
+  name: string,
+  url: string,
+  profileDir?: string,
+): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_edit", { id, shortName, name, url, profileDir });
+}
+
+export async function deleteCustomBang(id: string, profileDir?: string): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_delete_custom", { id, profileDir });
+}
+
+export async function exportBangs(profileDir?: string): Promise<string> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<string>("bangs_export", { profileDir });
+}
+
+export async function importBangs(json: string, profileDir?: string): Promise<BangsStatus> {
+  if (!isTauri()) throw new Error("Search engines are available in the desktop app.");
+  return invoke<BangsStatus>("bangs_import", { json, profileDir });
+}
+
+export async function getPermissions(profileDir?: string): Promise<PermissionsStatus> {
+  if (!isTauri()) {
+    return {
+      permissions: [],
+      chromeRunning: false,
+      profileName: "",
+      backupAvailable: false,
+    };
+  }
+  return invoke<PermissionsStatus>("permissions_status", { profileDir });
+}
+
+export async function revokePermission(
+  permission: string,
+  pattern: string,
+  profileDir?: string,
+): Promise<PermissionsStatus> {
+  if (!isTauri()) throw new Error("Site permissions are available in the desktop app.");
+  return invoke<PermissionsStatus>("permissions_revoke", { permission, pattern, profileDir });
+}
+
+export async function resetPermissions(profileDir?: string): Promise<PermissionsStatus> {
+  if (!isTauri()) throw new Error("Site permissions are available in the desktop app.");
+  return invoke<PermissionsStatus>("permissions_reset", { profileDir });
+}
+
+export async function getGoogleAgents(): Promise<GoogleAgentsStatus> {
+  if (!isTauri()) return { agents: [], activeCount: 0, disabledCount: 0 };
+  return invoke<GoogleAgentsStatus>("google_agents_status");
+}
+
+export async function setGoogleAgents(enabled: boolean): Promise<GoogleAgentsStatus> {
+  if (!isTauri()) throw new Error("Google background agents are available in the desktop app.");
+  return invoke<GoogleAgentsStatus>("set_google_agents", { enabled });
 }
 
 export async function getSyncAgent(): Promise<boolean> {
