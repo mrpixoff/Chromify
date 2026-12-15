@@ -3,30 +3,46 @@ import {
   applyBangs,
   applyIcon,
   cleanCache,
+  deleteCustomBang,
+  editBang,
+  exportBangs,
   getBangs,
   getCacheStatus,
   getChromeStatus,
   getDockIcons,
+  getGoogleAgents,
   getIconStatus,
+  getPermissions,
+  getPolicies,
+  getProfiles,
+  getResourceMode,
   getSyncAgent,
   iconFallback,
-  getPolicies,
   getSystemLocale,
-  launchTestProfile,
+  importBangs,
+  launchEphemeralWindow,
   previewIcon,
   resetAll,
   resetBangs,
+  resetPermissions,
   restoreMissingBangs,
   restartChrome,
   restoreIcon,
+  revokePermission,
+  setGoogleAgents,
   setPolicy,
+  setResourceMode,
   setSyncAgent,
   type BangsStatus,
   type CacheStatus,
   type ChromeStatus,
+  type GoogleAgentsStatus,
   type IconPreview,
   type IconStatus,
+  type PermissionsStatus,
   type PolicyStatus,
+  type ProfileInfo,
+  type ResourceMode,
 } from "./lib/api.js";
 import {
   interpolate,
@@ -78,6 +94,24 @@ const PRIVACY_TWEAKS: TweakMeta[] = [
     tip: "tweaks.httpsOnlyTip",
   },
   {
+    id: "webrtcLeak",
+    title: "tweaks.webrtcLeak",
+    meta: "tweaks.webrtcLeakMeta",
+    tip: "tweaks.webrtcLeakTip",
+  },
+  {
+    id: "blockNotifications",
+    title: "tweaks.blockNotifications",
+    meta: "tweaks.blockNotificationsMeta",
+    tip: "tweaks.blockNotificationsTip",
+  },
+  {
+    id: "blockGeolocation",
+    title: "tweaks.blockGeolocation",
+    meta: "tweaks.blockGeolocationMeta",
+    tip: "tweaks.blockGeolocationTip",
+  },
+  {
     id: "syncPreferences",
     title: "tweaks.syncPreferences",
     meta: "tweaks.syncPreferencesMeta",
@@ -122,6 +156,13 @@ const CACHE_ROWS: { id: string; title: TranslationKey; meta: TranslationKey; tip
     },
   ];
 
+const RESOURCE_MODES: { id: ResourceMode; label: TranslationKey; meta: TranslationKey }[] = [
+  { id: "off", label: "resources.off", meta: "resources.offMeta" },
+  { id: "auto", label: "resources.auto", meta: "resources.autoMeta" },
+  { id: "eco", label: "resources.eco", meta: "resources.ecoMeta" },
+  { id: "max", label: "resources.max", meta: "resources.maxMeta" },
+];
+
 const LANGUAGE_KEY = "chromify.language";
 const POLL_INTERVAL_MS = 5_000;
 const MAX_ICON_BYTES = 30 * 1024 * 1024;
@@ -141,6 +182,16 @@ let iconBusy: IconBusyAction = null;
 let policies: PolicyStatus | null = null;
 let cacheStatus: CacheStatus | null = null;
 let bangs: BangsStatus | null = null;
+let profiles: ProfileInfo[] = [];
+let selectedProfileDir: string | null = null;
+let profileBusy = false;
+let resourceMode: ResourceMode = "off";
+let resourceBusy = false;
+let googleAgents: GoogleAgentsStatus | null = null;
+let agentsBusy = false;
+let permissionsStatus: PermissionsStatus | null = null;
+let permissionBusy = false;
+let editingBangId: string | null = null;
 let policyBusy: string | null = null;
 let cacheBusy = false;
 let bangsBusy = false;
@@ -198,6 +249,14 @@ function hint(tip: TranslationKey): string {
   return `<span class="hint" tabindex="0" role="note"><span class="hint__mark" aria-hidden="true">?</span><span class="hint__tip" data-i18n="${tip}"></span></span>`;
 }
 
+function profileDir(): string | undefined {
+  return selectedProfileDir ?? undefined;
+}
+
+function profileSelect(id: string, className = "profile-select"): string {
+  return `<select class="${className}" id="${id}" data-profile-select data-i18n-aria="profiles.title"></select>`;
+}
+
 function tweakRow(item: TweakMeta): string {
   return `
           <div class="setting-row">
@@ -247,6 +306,9 @@ function template(): string {
       </div>
 
       <div class="titlebar__controls">
+        <div class="header-profile" id="header-profile" hidden>
+          ${profileSelect("header-profile-select", "profile-select profile-select--header")}
+        </div>
         <button class="button button--primary titlebar__action" id="restart-chrome" type="button">
           <span class="button__label" id="restart-label" data-i18n="chrome.restartAction"></span>
         </button>
@@ -276,15 +338,42 @@ function template(): string {
           <div class="setting-row">
             <div class="setting-row__text">
               <span class="setting-title-line">
-                <span class="setting-title" data-i18n="chrome.testProfile"></span>
-                ${hint("chrome.testProfileTip")}
+                <span class="setting-title" data-i18n="chrome.ephemeralWindow"></span>
+                ${hint("chrome.ephemeralWindowTip")}
               </span>
-              <span class="setting-meta" data-i18n="chrome.testProfileMeta"></span>
+              <span class="setting-meta" data-i18n="chrome.ephemeralWindowMeta"></span>
             </div>
             <button class="button" id="test-profile" type="button">
-              <span class="button__label" id="test-label" data-i18n="chrome.testProfileAction"></span>
+              <span class="button__label" id="test-label" data-i18n="chrome.openAction"></span>
             </button>
           </div>
+        </div>
+      </section>
+
+      <section class="glass group group--resources">
+        <div class="group-header">
+          <h2 class="group-title-line">
+            <span data-i18n="resources.title"></span>
+            ${hint("resources.tip")}
+          </h2>
+          <span class="resource-active" id="resource-active"></span>
+        </div>
+        <div class="resource-body">
+          <div class="segmented" id="resource-segmented" role="group" data-i18n-aria="resources.title">
+            ${RESOURCE_MODES.map(
+              (mode) => `
+            <button
+              class="segmented__item"
+              type="button"
+              data-resource-mode="${mode.id}"
+              aria-pressed="false"
+            ><span data-i18n="${mode.label}"></span></button>`,
+            ).join("")}
+          </div>
+          <span class="resource-meta" id="resource-meta"></span>
+        </div>
+        <div class="group-footer">
+          <span class="group-note" data-i18n="resources.note"></span>
         </div>
       </section>
 
@@ -367,6 +456,25 @@ function template(): string {
         </div>
         <div class="group-body">
           ${tweakRows(PRIVACY_TWEAKS)}
+          <div class="setting-row">
+            <div class="setting-row__text">
+              <span class="setting-title-line">
+                <span class="setting-title" data-i18n="agents.title"></span>
+                ${hint("agents.tip")}
+              </span>
+              <span class="setting-meta" id="agents-meta"></span>
+            </div>
+            <button
+              class="switch"
+              id="google-agents-toggle"
+              type="button"
+              role="switch"
+              aria-checked="false"
+              data-i18n-aria="agents.title"
+            >
+              <span class="switch__knob" aria-hidden="true"></span>
+            </button>
+          </div>
         </div>
       </section>
 
@@ -393,6 +501,8 @@ function template(): string {
           </button>
         </div>
         <div class="group-meta">
+          ${profileSelect("cache-profile", "profile-select profile-select--inline")}
+          <span class="separator" aria-hidden="true">·</span>
           <span id="cache-profiles"></span>
         </div>
         <div class="group-body">
@@ -431,6 +541,8 @@ function template(): string {
         </div>
 
         <div class="group-meta">
+          ${profileSelect("bangs-profile-select", "profile-select profile-select--inline")}
+          <span class="separator" aria-hidden="true">·</span>
           <span id="bangs-profile"></span>
         </div>
 
@@ -453,7 +565,16 @@ function template(): string {
             spellcheck="false"
             data-i18n-placeholder="bangs.filter"
           />
+          <div class="button-row">
+            <button class="button" id="bangs-export" type="button">
+              <span data-i18n="bangs.export"></span>
+            </button>
+            <button class="button" id="bangs-import" type="button">
+              <span data-i18n="bangs.import"></span>
+            </button>
+          </div>
         </div>
+        <input id="bangs-import-input" type="file" accept="application/json,.json" hidden />
 
         <div class="bangs-list" id="bangs-list" role="group" data-i18n-aria="bangs.title"></div>
 
@@ -526,6 +647,28 @@ function template(): string {
         </div>
       </section>
 
+      <section class="glass group group--permissions">
+        <div class="group-header">
+          <h2 class="group-title-line">
+            <span data-i18n="permissions.title"></span>
+            ${hint("permissions.tip")}
+          </h2>
+          <span class="group-count" id="permissions-count"></span>
+        </div>
+        <div class="group-meta">
+          ${profileSelect("permissions-profile-select", "profile-select profile-select--inline")}
+          <span class="separator" aria-hidden="true">·</span>
+          <span id="permissions-profile"></span>
+        </div>
+        <div class="permission-list" id="permission-list" role="group" data-i18n-aria="permissions.title"></div>
+        <div class="group-footer group-footer--split">
+          <span class="group-note" id="permissions-note"></span>
+          <button class="button" id="permissions-reset" type="button">
+            <span id="permissions-reset-label" data-i18n="permissions.reset"></span>
+          </button>
+        </div>
+      </section>
+
       <section class="glass group">
         <div class="group-header">
           <h2 data-i18n="reset.title"></h2>
@@ -585,8 +728,12 @@ function applyLanguage(): void {
   renderStatus();
   renderIconState();
   renderTweaks();
+  renderProfiles();
+  renderResources();
+  renderAgents();
   renderCache();
   renderBangs();
+  renderPermissions();
 }
 
 function renderStatus(): void {
@@ -634,7 +781,7 @@ function renderStatus(): void {
   const testLabel = document.querySelector<HTMLElement>("#test-label");
   if (testLabel) {
     testLabel.textContent =
-      busy === "test" ? t("chrome.launchingTest") : t("chrome.testProfileAction");
+      busy === "test" ? t("chrome.launchingEphemeral") : t("chrome.openAction");
   }
 
   const restartButton = document.querySelector<HTMLButtonElement>("#restart-chrome");
@@ -748,6 +895,86 @@ function renderTweaks(): void {
   }
 }
 
+function renderProfiles(): void {
+  const selects = document.querySelectorAll<HTMLSelectElement>("[data-profile-select]");
+  const multiple = profiles.length > 1;
+  for (const select of selects) {
+    select.textContent = "";
+    if (profiles.length === 0) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = t("common.notAvailable");
+      select.append(option);
+    } else {
+      for (const profile of profiles) {
+        const option = document.createElement("option");
+        option.value = profile.dir;
+        option.textContent = profile.active
+          ? `${profile.name} · ${t("profiles.active")}`
+          : profile.name;
+        select.append(option);
+      }
+    }
+    select.value = selectedProfileDir ?? profiles.find((profile) => profile.active)?.dir ?? "";
+    select.disabled = profileBusy || !multiple;
+    select.title = t("profiles.tip");
+    select.hidden = !multiple;
+    const separator = select.nextElementSibling as HTMLElement | null;
+    if (separator?.classList.contains("separator")) separator.hidden = !multiple;
+  }
+
+  const header = document.querySelector<HTMLElement>("#header-profile");
+  if (header) header.hidden = !multiple;
+}
+
+function renderResources(): void {
+  const active = RESOURCE_MODES.find((mode) => mode.id === resourceMode) ?? RESOURCE_MODES[0];
+  const meta = document.querySelector<HTMLElement>("#resource-meta");
+  if (meta) meta.textContent = t(active.meta);
+
+  const indicator = document.querySelector<HTMLElement>("#resource-active");
+  if (indicator) {
+    indicator.textContent = resourceBusy
+      ? t("resources.applying")
+      : interpolate(t("resources.active"), { mode: t(active.label) });
+  }
+
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-resource-mode]")) {
+    const mode = button.dataset.resourceMode;
+    const selected = mode === resourceMode;
+    button.classList.toggle("is-active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    button.disabled = resourceBusy || !mode;
+  }
+}
+
+function renderAgents(): void {
+  const toggle = document.querySelector<HTMLButtonElement>("#google-agents-toggle");
+  const meta = document.querySelector<HTMLElement>("#agents-meta");
+  const total = googleAgents?.agents.length ?? 0;
+  const activeCount = googleAgents?.activeCount ?? 0;
+
+  if (toggle) {
+    const on = activeCount > 0;
+    toggle.classList.toggle("is-on", on);
+    toggle.setAttribute("aria-checked", String(on));
+    toggle.disabled = agentsBusy || total === 0;
+    toggle.classList.toggle("is-busy", agentsBusy);
+  }
+
+  if (meta) {
+    if (total === 0) {
+      meta.textContent = t("agents.none");
+    } else {
+      meta.textContent = `${interpolate(t("agents.active"), {
+        count: String(activeCount),
+      })} · ${interpolate(t("agents.disabled"), {
+        count: String(googleAgents?.disabledCount ?? 0),
+      })}`;
+    }
+  }
+}
+
 function renderCache(): void {
   const sizes = new Map((cacheStatus?.categories ?? []).map((item) => [item.id, item.bytes]));
 
@@ -820,8 +1047,66 @@ function renderBangs(): void {
     list.append(empty);
   } else {
     for (const bang of visible) {
-      const row = document.createElement("label");
+      if (editingBangId === bang.id) {
+        const form = document.createElement("div");
+        form.className = "bang-edit-form";
+        form.id = "bang-edit-form";
+
+        const fields: { field: string; value: string; placeholder: TranslationKey; aria: TranslationKey; wide?: boolean }[] = [
+          {
+            field: "short",
+            value: bang.keyword,
+            placeholder: "bangs.shortPlaceholder",
+            aria: "bangs.short",
+          },
+          { field: "name", value: bang.name, placeholder: "bangs.name", aria: "bangs.name" },
+          {
+            field: "url",
+            value: bang.url,
+            placeholder: "bangs.urlPlaceholder",
+            aria: "bangs.url",
+            wide: true,
+          },
+        ];
+        for (const item of fields) {
+          const input = document.createElement("input");
+          input.className = `text-input${item.wide ? " bang-edit-form__wide" : ""}`;
+          input.type = "text";
+          input.autocomplete = "off";
+          input.spellcheck = false;
+          input.value = item.value;
+          input.placeholder = t(item.placeholder);
+          input.setAttribute("aria-label", t(item.aria));
+          input.dataset.field = item.field;
+          input.disabled = bangsBusy;
+          form.append(input);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "bang-edit-form__actions";
+        const cancel = document.createElement("button");
+        cancel.className = "button";
+        cancel.type = "button";
+        cancel.dataset.bangCancel = bang.id;
+        cancel.textContent = t("bangs.cancel");
+        cancel.disabled = bangsBusy;
+        const save = document.createElement("button");
+        save.className = "button button--primary";
+        save.type = "button";
+        save.dataset.bangSave = bang.id;
+        save.textContent = t("bangs.save");
+        save.disabled = bangsBusy;
+        actions.append(cancel, save);
+        form.append(actions);
+        list.append(form);
+        continue;
+      }
+
+      const row = document.createElement("div");
       row.className = "bang-row";
+
+      const toggle = document.createElement("label");
+      toggle.className = "bang-toggle";
       const check = document.createElement("input");
       check.type = "checkbox";
       check.className = "bang-check";
@@ -834,14 +1119,34 @@ function renderBangs(): void {
       const name = document.createElement("span");
       name.className = "bang-name";
       name.textContent = bang.name;
+      toggle.append(check, key, name);
       if (!bang.builtin) {
         const tag = document.createElement("span");
         tag.className = "bang-tag";
         tag.textContent = "+";
-        row.append(check, key, name, tag);
-      } else {
-        row.append(check, key, name);
+        toggle.append(tag);
       }
+
+      const actions = document.createElement("div");
+      actions.className = "bang-actions";
+      const edit = document.createElement("button");
+      edit.className = "bang-action";
+      edit.type = "button";
+      edit.dataset.bangEdit = bang.id;
+      edit.textContent = t("bangs.edit");
+      edit.disabled = bangsBusy;
+      actions.append(edit);
+      if (!bang.builtin) {
+        const remove = document.createElement("button");
+        remove.className = "bang-action bang-action--danger";
+        remove.type = "button";
+        remove.dataset.bangDelete = bang.id;
+        remove.textContent = t("bangs.delete");
+        remove.disabled = bangsBusy;
+        actions.append(remove);
+      }
+
+      row.append(toggle, actions);
       list.append(row);
     }
   }
@@ -903,6 +1208,88 @@ function renderBangs(): void {
   if (reset) reset.disabled = bangsBusy || running;
   const add = document.querySelector<HTMLButtonElement>("#bang-add");
   if (add) add.disabled = bangsBusy;
+  for (const tool of ["#bangs-export", "#bangs-import"]) {
+    const button = document.querySelector<HTMLButtonElement>(tool);
+    if (button) button.disabled = bangsBusy || !bangs;
+  }
+}
+
+function renderPermissions(): void {
+  const list = document.querySelector<HTMLElement>("#permission-list");
+  const count = document.querySelector<HTMLElement>("#permissions-count");
+  const profile = document.querySelector<HTMLElement>("#permissions-profile");
+  const note = document.querySelector<HTMLElement>("#permissions-note");
+  const reset = document.querySelector<HTMLButtonElement>("#permissions-reset");
+  const resetLabel = document.querySelector<HTMLElement>("#permissions-reset-label");
+  if (!list) return;
+
+  const entries = permissionsStatus?.permissions ?? [];
+  list.textContent = "";
+
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "permission-empty";
+    empty.textContent = t("permissions.empty");
+    list.append(empty);
+  } else {
+    const groups = new Map<string, typeof entries>();
+    for (const entry of entries) {
+      const existing = groups.get(entry.domain) ?? [];
+      existing.push(entry);
+      groups.set(entry.domain, existing);
+    }
+    for (const [domain, items] of groups) {
+      const row = document.createElement("div");
+      row.className = "permission-row";
+      const name = document.createElement("span");
+      name.className = "permission-domain";
+      name.textContent = domain;
+      const tags = document.createElement("div");
+      tags.className = "permission-tags";
+      for (const item of items) {
+        const tag = document.createElement("button");
+        tag.className = "permission-tag";
+        tag.type = "button";
+        tag.dataset.permission = item.permission;
+        tag.dataset.pattern = item.pattern;
+        tag.title = t("permissions.revoke");
+        tag.disabled = permissionBusy || (permissionsStatus?.chromeRunning ?? false);
+        const label = document.createElement("span");
+        label.textContent = t(`permissions.${item.permission}` as TranslationKey);
+        const cross = document.createElement("span");
+        cross.className = "permission-tag__remove";
+        cross.setAttribute("aria-hidden", "true");
+        cross.textContent = "×";
+        tag.append(label, cross);
+        tags.append(tag);
+      }
+      row.append(name, tags);
+      list.append(row);
+    }
+  }
+
+  if (count) {
+    count.textContent = entries.length > 0 ? String(entries.length) : "";
+  }
+  if (profile) {
+    profile.textContent = permissionsStatus?.profileName
+      ? interpolate(t("bangs.activeProfile"), { name: permissionsStatus.profileName })
+      : "";
+  }
+
+  const running = permissionsStatus?.chromeRunning ?? false;
+  if (note) {
+    note.textContent = running ? t("permissions.running") : t("permissions.backup");
+    note.classList.toggle("is-warning", running);
+  }
+  if (reset) {
+    reset.disabled =
+      permissionBusy || running || entries.length === 0 || !permissionsStatus;
+    reset.classList.toggle("is-busy", permissionBusy);
+  }
+  if (resetLabel) {
+    resetLabel.textContent = permissionBusy ? t("permissions.resetting") : t("permissions.reset");
+  }
 }
 
 function showToast(message: string, tone: ToastTone = "info"): void {
@@ -964,13 +1351,53 @@ async function loadPolicies(): Promise<void> {
 
 async function loadCache(manual = false): Promise<void> {
   try {
-    cacheStatus = await getCacheStatus();
+    cacheStatus = await getCacheStatus(profileDir());
     renderCache();
     if (manual) showToast(t("toast.statusUpdated"), "success");
   } catch (error) {
     showToast(interpolate(t("cache.error"), { error: errorMessage(error) }), "error");
     renderCache();
   }
+}
+
+async function loadProfiles(): Promise<void> {
+  try {
+    profiles = await getProfiles();
+    if (!selectedProfileDir) {
+      selectedProfileDir =
+        profiles.find((profile) => profile.active)?.dir ?? profiles[0]?.dir ?? null;
+    }
+  } catch {
+    profiles = [];
+  }
+  renderProfiles();
+}
+
+async function loadResources(): Promise<void> {
+  try {
+    resourceMode = (await getResourceMode()).mode;
+  } catch {
+    resourceMode = "off";
+  }
+  renderResources();
+}
+
+async function loadAgents(): Promise<void> {
+  try {
+    googleAgents = await getGoogleAgents();
+  } catch {
+    googleAgents = null;
+  }
+  renderAgents();
+}
+
+async function loadPermissions(): Promise<void> {
+  try {
+    permissionsStatus = await getPermissions(profileDir());
+  } catch (error) {
+    showToast(interpolate(t("permissions.error"), { error: errorMessage(error) }), "error");
+  }
+  renderPermissions();
 }
 
 async function loadSyncAgent(): Promise<void> {
@@ -984,7 +1411,7 @@ async function loadSyncAgent(): Promise<void> {
 
 async function loadBangs(syncSelection = false): Promise<void> {  try {
     const first = bangs === null;
-    bangs = await getBangs();
+    bangs = await getBangs(profileDir());
     if (syncSelection || first) {
       selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
     }
@@ -999,7 +1426,7 @@ async function handleApplyBangs(): Promise<void> {
   bangsBusy = true;
   renderBangs();
   try {
-    bangs = await applyBangs([...selectedBangs]);
+    bangs = await applyBangs([...selectedBangs], profileDir());
     showToast(t("bangs.applied"), "success");
   } catch (error) {
     showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
@@ -1014,7 +1441,7 @@ async function handleResetBangs(): Promise<void> {
   bangsBusy = true;
   renderBangs();
   try {
-    bangs = await resetBangs();
+    bangs = await resetBangs(profileDir());
     selectedBangs.clear();
     showToast(t("bangs.removed"), "success");
   } catch (error) {
@@ -1031,7 +1458,7 @@ async function handleRestoreMissing(): Promise<void> {
   renderBangs();
   try {
     const restored = bangs?.missingCount ?? 0;
-    bangs = await restoreMissingBangs();
+    bangs = await restoreMissingBangs(profileDir());
     selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
     showToast(interpolate(t("bangs.restored"), { count: String(restored) }), "success");
     await refreshChrome();
@@ -1070,7 +1497,7 @@ async function handleAddBang(): Promise<void> {
   bangsBusy = true;
   renderBangs();
   try {
-    bangs = await addBang(short.value, name.value, url.value);
+    bangs = await addBang(short.value, name.value, url.value, profileDir());
     for (const bang of bangs.bangs) {
       if (!before.has(bang.id)) selectedBangs.add(bang.id);
     }
@@ -1083,6 +1510,157 @@ async function handleAddBang(): Promise<void> {
   } finally {
     bangsBusy = false;
     renderBangs();
+  }
+}
+
+async function handleSetResourceMode(mode: ResourceMode): Promise<void> {
+  if (resourceBusy || mode === resourceMode) return;
+  resourceBusy = true;
+  renderResources();
+  try {
+    resourceMode = (await setResourceMode(mode)).mode;
+    showToast(t("resources.applied"), "success");
+  } catch (error) {
+    showToast(interpolate(t("resources.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    resourceBusy = false;
+    renderResources();
+  }
+}
+
+async function handleToggleAgents(): Promise<void> {
+  if (agentsBusy || !googleAgents || googleAgents.agents.length === 0) return;
+  const next = googleAgents.activeCount === 0;
+  agentsBusy = true;
+  renderAgents();
+  try {
+    googleAgents = await setGoogleAgents(next);
+    showToast(t("agents.updated"), "success");
+  } catch (error) {
+    showToast(interpolate(t("agents.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    agentsBusy = false;
+    renderAgents();
+  }
+}
+
+async function handleRevokePermission(permission: string, pattern: string): Promise<void> {
+  if (permissionBusy) return;
+  permissionBusy = true;
+  renderPermissions();
+  try {
+    permissionsStatus = await revokePermission(permission, pattern, profileDir());
+    showToast(t("permissions.revoked"), "success");
+  } catch (error) {
+    showToast(interpolate(t("permissions.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    permissionBusy = false;
+    renderPermissions();
+  }
+}
+
+async function handleResetPermissions(): Promise<void> {
+  if (permissionBusy) return;
+  permissionBusy = true;
+  renderPermissions();
+  try {
+    permissionsStatus = await resetPermissions(profileDir());
+    showToast(t("permissions.resetDone"), "success");
+  } catch (error) {
+    showToast(interpolate(t("permissions.error"), { error: errorMessage(error) }), "error");
+  } finally {
+    permissionBusy = false;
+    renderPermissions();
+  }
+}
+
+async function handleExportBangs(): Promise<void> {
+  if (bangsBusy) return;
+  bangsBusy = true;
+  renderBangs();
+  try {
+    const json = await exportBangs(profileDir());
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "chromify-bangs.json";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    showToast(t("bangs.exported"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.exportError"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleImportBangs(file: File): Promise<void> {
+  if (bangsBusy) return;
+  bangsBusy = true;
+  renderBangs();
+  try {
+    bangs = await importBangs(await file.text(), profileDir());
+    selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
+    showToast(t("bangs.imported"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.importError"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleSaveBang(id: string): Promise<void> {
+  if (bangsBusy) return;
+  const form = document.querySelector<HTMLElement>("#bang-edit-form");
+  const short = form?.querySelector<HTMLInputElement>('[data-field="short"]');
+  const name = form?.querySelector<HTMLInputElement>('[data-field="name"]');
+  const url = form?.querySelector<HTMLInputElement>('[data-field="url"]');
+  if (!short || !name || !url) return;
+
+  bangsBusy = true;
+  renderBangs();
+  try {
+    bangs = await editBang(id, short.value, name.value, url.value, profileDir());
+    editingBangId = null;
+    showToast(t("bangs.edited"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.editError"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function handleDeleteBang(id: string): Promise<void> {
+  if (bangsBusy) return;
+  bangsBusy = true;
+  renderBangs();
+  try {
+    bangs = await deleteCustomBang(id, profileDir());
+    selectedBangs.delete(id);
+    if (editingBangId === id) editingBangId = null;
+    showToast(t("bangs.deleted"), "success");
+  } catch (error) {
+    showToast(interpolate(t("bangs.deleteError"), { error: errorMessage(error) }), "error");
+  } finally {
+    bangsBusy = false;
+    renderBangs();
+  }
+}
+
+async function selectProfile(dir: string): Promise<void> {
+  if (!dir || dir === selectedProfileDir || profileBusy) return;
+  selectedProfileDir = dir;
+  profileBusy = true;
+  renderProfiles();
+  try {
+    await Promise.all([loadCache(), loadBangs(true), loadPermissions()]);
+  } finally {
+    profileBusy = false;
+    renderProfiles();
   }
 }
 
@@ -1118,7 +1696,7 @@ async function handleCleanCache(): Promise<void> {
   cacheBusy = true;
   renderCache();
   try {
-    cacheStatus = await cleanCache([...selectedCache]);
+    cacheStatus = await cleanCache([...selectedCache], profileDir());
     showToast(
       interpolate(t("cache.done"), {
         size: formatBytes(Math.max(0, before - selectedCacheBytes())),
@@ -1143,9 +1721,12 @@ async function handleResetAll(): Promise<void> {
     iconStatus = await getIconStatus();
     if (outcome.bangsCleared) selectedBangs.clear();
     if (outcome.agentRemoved) syncAgentEnabled = false;
+    resourceMode = "off";
+    editingBangId = null;
     renderTweaks();
     renderIconState();
-    await loadBangs(outcome.bangsCleared);
+    renderResources();
+    await Promise.all([loadBangs(outcome.bangsCleared), loadAgents(), loadPermissions()]);
     showToast(t("reset.done"), "success");
   } catch (error) {
     showToast(interpolate(t("reset.error"), { error: errorMessage(error) }), "error");
@@ -1265,8 +1846,8 @@ async function handleTestProfile(): Promise<void> {
   busy = "test";
   renderStatus();
   try {
-    await launchTestProfile();
-    showToast(t("toast.testOpened"), "success");
+    await launchEphemeralWindow();
+    showToast(t("toast.ephemeralOpened"), "success");
     await refreshChrome();
   } catch (error) {
     showToast(interpolate(t("chrome.actionError"), { error: errorMessage(error) }), "error");
@@ -1322,6 +1903,38 @@ function bindEvents(): void {
     });
   }
 
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-resource-mode]")) {
+    button.addEventListener("click", () => {
+      const mode = button.dataset.resourceMode as ResourceMode | undefined;
+      if (mode === "off" || mode === "auto" || mode === "eco" || mode === "max") {
+        void handleSetResourceMode(mode);
+      }
+    });
+  }
+
+  document
+    .querySelector<HTMLButtonElement>("#google-agents-toggle")
+    ?.addEventListener("click", () => {
+      void handleToggleAgents();
+    });
+
+  for (const select of document.querySelectorAll<HTMLSelectElement>("[data-profile-select]")) {
+    select.addEventListener("change", () => {
+      void selectProfile(select.value);
+    });
+  }
+
+  document.querySelector<HTMLButtonElement>("#permissions-reset")?.addEventListener("click", () => {
+    void handleResetPermissions();
+  });
+  document.querySelector<HTMLElement>("#permission-list")?.addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-permission]");
+    if (!target) return;
+    const permission = target.dataset.permission;
+    const pattern = target.dataset.pattern;
+    if (permission && pattern) void handleRevokePermission(permission, pattern);
+  });
+
   for (const check of document.querySelectorAll<HTMLInputElement>("[data-cache-id]")) {
     check.addEventListener("change", () => {
       const id = check.dataset.cacheId;
@@ -1357,6 +1970,18 @@ function bindEvents(): void {
   document.querySelector<HTMLButtonElement>("#bang-add")?.addEventListener("click", () => {
     void handleAddBang();
   });
+  document.querySelector<HTMLButtonElement>("#bangs-export")?.addEventListener("click", () => {
+    void handleExportBangs();
+  });
+  document.querySelector<HTMLButtonElement>("#bangs-import")?.addEventListener("click", () => {
+    document.querySelector<HTMLInputElement>("#bangs-import-input")?.click();
+  });
+  document.querySelector<HTMLInputElement>("#bangs-import-input")?.addEventListener("change", (event) => {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (file) void handleImportBangs(file);
+    input.value = "";
+  });
   document.querySelector<HTMLInputElement>("#bangs-filter")?.addEventListener("input", (event) => {
     bangFilter = (event.target as HTMLInputElement).value;
     renderBangs();
@@ -1369,6 +1994,25 @@ function bindEvents(): void {
     if (check.checked) selectedBangs.add(id);
     else selectedBangs.delete(id);
     renderBangs();
+  });
+  document.querySelector<HTMLElement>("#bangs-list")?.addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>("button");
+    if (!target) return;
+    const editId = target.dataset.bangEdit;
+    const saveId = target.dataset.bangSave;
+    const cancelId = target.dataset.bangCancel;
+    const deleteId = target.dataset.bangDelete;
+    if (editId) {
+      editingBangId = editId;
+      renderBangs();
+    } else if (saveId) {
+      void handleSaveBang(saveId);
+    } else if (cancelId) {
+      editingBangId = null;
+      renderBangs();
+    } else if (deleteId) {
+      void handleDeleteBang(deleteId);
+    }
   });
 
   const drop = document.querySelector<HTMLElement>("#icon-drop");
@@ -1417,6 +2061,7 @@ function bindEvents(): void {
       void refreshChrome();
       void loadCache();
       void loadBangs();
+      void loadPermissions();
     }
   });
 }
@@ -1431,12 +2076,16 @@ async function boot(): Promise<void> {
   applyLanguage();
   document.documentElement.classList.add("is-ready");
 
+  await loadProfiles();
   await Promise.all([
     refreshChrome(),
     loadIconState(),
     loadPolicies(),
+    loadResources(),
+    loadAgents(),
     loadCache(),
     loadBangs(),
+    loadPermissions(),
     loadSyncAgent(),
   ]);
   statusTimer = window.setInterval(() => {

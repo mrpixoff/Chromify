@@ -25,6 +25,10 @@ fn reset_all() -> Result<ResetOutcome, String> {
     let agent_removed = sync_agent::remove().is_ok();
     let google_agents_restored = google_agents::reset().is_ok();
     let policies = policies::reset_policies()?;
+    // Resource policies have their own switch: Reset All always returns it to
+    // `off` and releases renderer processes from the efficiency class.
+    let _ = policies::reset_resource_mode();
+    chrome::set_renderer_policy(state::ResourceMode::Off);
     // Restoring the icon and clearing bangs are best-effort: a missing Chrome
     // or profile must not block clearing policies.
     let icon_restored = icon::restore_icon().is_ok();
@@ -65,6 +69,8 @@ pub fn run() {
             policies::policies_status,
             policies::set_policy,
             policies::reset_policies,
+            policies::resource_mode_status,
+            policies::set_resource_mode,
             google_agents::google_agents_status,
             google_agents::set_google_agents,
             cache::cache_status,

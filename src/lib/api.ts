@@ -63,6 +63,12 @@ export interface PolicyStatus {
   backupAvailable: boolean;
 }
 
+export type ResourceMode = "off" | "auto" | "eco" | "max";
+
+export interface ResourceModeStatus {
+  mode: ResourceMode;
+}
+
 export interface CacheCategory {
   id: string;
   bytes: number;
@@ -217,6 +223,16 @@ export async function getPolicies(): Promise<PolicyStatus> {
 export async function setPolicy(id: string, enabled: boolean): Promise<PolicyStatus> {
   if (!isTauri()) throw new Error("Chrome tweaks are available in the desktop app.");
   return invoke<PolicyStatus>("set_policy", { id, enabled });
+}
+
+export async function getResourceMode(): Promise<ResourceModeStatus> {
+  if (!isTauri()) return { mode: "off" };
+  return invoke<ResourceModeStatus>("resource_mode_status");
+}
+
+export async function setResourceMode(mode: ResourceMode): Promise<ResourceModeStatus> {
+  if (!isTauri()) throw new Error("Resource modes are available in the desktop app.");
+  return invoke<ResourceModeStatus>("set_resource_mode", { mode });
 }
 
 export async function getCacheStatus(profileDir?: string): Promise<CacheStatus> {

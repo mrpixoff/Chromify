@@ -1,3 +1,4 @@
+use crate::state::ResourceMode;
 use plist::{Dictionary, Value};
 use serde::Serialize;
 use std::fs;
@@ -5,6 +6,110 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const DOMAIN: &str = "com.google.Chrome";
+
+/// Every Chrome policy that belongs to the resource-mode switch. `off` removes
+/// all of them; each mode writes its own subset and clears the rest.
+const RESOURCE_KEYS: [&str; 6] = [
+    "HighEfficiencyModeEnabled",
+    "HighEfficiencyModeTimeBeforeDiscardInMinutes",
+    "BatterySaverModeAvailability",
+    "NetworkPredictionOptions",
+    "IntensiveWakeUpThrottlingEnabled",
+    "HardwareAccelerationModeEnabled",
+];
+
+fn resource_targets(mode: ResourceMode) -> Vec<(&'static str, Option<PolicyValue>)> {
+    let bool_value = |flag: bool| Some(PolicyValue::Bool(flag));
+    let int_value = |number: i64| Some(PolicyValue::Int(number));
+
+    match mode {
+        ResourceMode::Off => RESOURCE_KEYS.iter().map(|key| (*key, None)).collect(),
+        ResourceMode::Auto => vec![
+            ("HighEfficiencyModeEnabled", bool_value(true)),
+            ("HighEfficiencyModeTimeBeforeDiscardInMinutes", None),
+            ("BatterySaverModeAvailability", int_value(1)),
+            ("NetworkPredictionOptions", int_value(0)),
+            ("IntensiveWakeUpThrottlingEnabled", None),
+            ("HardwareAccelerationModeEnabled", None),
+        ],
+        ResourceMode::Eco => vec![
+            ("HighEfficiencyModeEnabled", bool_value(true)),
+            (
+                "HighEfficiencyModeTimeBeforeDiscardInMinutes",
+                int_value(10),
+            ),
+            ("BatterySaverModeAvailability", int_value(2)),
+            ("NetworkPredictionOptions", int_value(2)),
+            ("IntensiveWakeUpThrottlingEnabled", None),
+            ("HardwareAccelerationModeEnabled", None),
+        ],
+        ResourceMode::Max => vec![
+            ("HighEfficiencyModeEnabled", bool_value(false)),
+            ("HighEfficiencyModeTimeBeforeDiscardInMinutes", None),
+            ("BatterySaverModeAvailability", int_value(0)),
+            ("NetworkPredictionOptions", int_value(0)),
+            ("IntensiveWakeUpThrottlingEnabled", bool_value(false)),
+            ("HardwareAccelerationModeEnabled", bool_value(true)),
+        ],
+    }
+}
+
+#[cfg(test)]
+fn apply_resource_targets(dict: &mut Dictionary, mode: ResourceMode) {
+    for (key, value) in resource_targets(mode) {
+        match value {
+            Some(value) => {
+                dict.insert(key.to_string(), value.to_plist());
+            }
+            None => {
+                dict.remove(key);
+            }
+        }
+    }
+}
+
+fn apply_resource_policies(mode: ResourceMode) -> Result<(), String> {
+    ensure_backup()?;
+    for (key, value) in resource_targets(mode) {
+        match value {
+            Some(value) => write_value(key, &value.to_plist())?,
+            None => delete_key(key),
+        }
+    }
+    Ok(())
+}
+
+/// Removes every resource-mode policy and stores `off`. Used by Reset All.
+pub fn reset_resource_mode() -> Result<(), String> {
+    for key in RESOURCE_KEYS {
+        delete_key(key);
+    }
+    let config = config_dir()?;
+    crate::state::save_resource_mode(&config, ResourceMode::Off)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceModeStatus {
+    pub mode: ResourceMode,
+}
+
+#[tauri::command]
+pub fn resource_mode_status() -> ResourceModeStatus {
+    let mode = config_dir()
+        .map(|config| crate::state::load_resource_mode(&config))
+        .unwrap_or_default();
+    ResourceModeStatus { mode }
+}
+
+#[tauri::command]
+pub fn set_resource_mode(mode: ResourceMode) -> Result<ResourceModeStatus, String> {
+    apply_resource_policies(mode)?;
+    let config = config_dir()?;
+    crate::state::save_resource_mode(&config, mode)?;
+    crate::chrome::set_renderer_policy(mode);
+    Ok(ResourceModeStatus { mode })
+}
 
 #[derive(Clone, Copy)]
 enum PolicyValue {
@@ -588,6 +693,123 @@ mod tests {
         ] {
             assert!(keys.contains(&expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn resource_modes_write_the_documented_policies_and_roll_back_to_off() {
+        let mut dict = Dictionary::new();
+
+        apply_resource_targets(&mut dict, ResourceMode::Auto);
+        assert_eq!(
+            dict.get("HighEfficiencyModeEnabled").and_then(Value::as_boolean),
+            Some(true)
+        );
+        assert_eq!(
+            dict.get("BatterySaverModeAvailability")
+                .and_then(Value::as_signed_integer),
+            Some(1)
+        );
+        assert_eq!(
+            dict.get("NetworkPredictionOptions")
+                .and_then(Value::as_signed_integer),
+            Some(0)
+        );
+        assert!(!dict.contains_key("HighEfficiencyModeTimeBeforeDiscardInMinutes"));
+        assert!(!dict.contains_key("IntensiveWakeUpThrottlingEnabled"));
+
+        apply_resource_targets(&mut dict, ResourceMode::Eco);
+        assert_eq!(
+            dict.get("HighEfficiencyModeEnabled").and_then(Value::as_boolean),
+            Some(true)
+        );
+        assert_eq!(
+            dict.get("HighEfficiencyModeTimeBeforeDiscardInMinutes")
+                .and_then(Value::as_signed_integer),
+            Some(10)
+        );
+        assert_eq!(
+            dict.get("BatterySaverModeAvailability")
+                .and_then(Value::as_signed_integer),
+            Some(2)
+        );
+        assert_eq!(
+            dict.get("NetworkPredictionOptions")
+                .and_then(Value::as_signed_integer),
+            Some(2)
+        );
+        assert!(!dict.contains_key("IntensiveWakeUpThrottlingEnabled"));
+
+        apply_resource_targets(&mut dict, ResourceMode::Max);
+        assert_eq!(
+            dict.get("HighEfficiencyModeEnabled").and_then(Value::as_boolean),
+            Some(false)
+        );
+        assert_eq!(
+            dict.get("BatterySaverModeAvailability")
+                .and_then(Value::as_signed_integer),
+            Some(0)
+        );
+        assert_eq!(
+            dict.get("NetworkPredictionOptions")
+                .and_then(Value::as_signed_integer),
+            Some(0)
+        );
+        assert_eq!(
+            dict.get("IntensiveWakeUpThrottlingEnabled")
+                .and_then(Value::as_boolean),
+            Some(false)
+        );
+        assert_eq!(
+            dict.get("HardwareAccelerationModeEnabled")
+                .and_then(Value::as_boolean),
+            Some(true)
+        );
+        assert!(!dict.contains_key("HighEfficiencyModeTimeBeforeDiscardInMinutes"));
+
+        // Off removes every resource key and leaves unrelated preferences alone.
+        dict.insert(
+            "SomeOtherKey".to_string(),
+            Value::String("keep".to_string()),
+        );
+        apply_resource_targets(&mut dict, ResourceMode::Off);
+        for key in RESOURCE_KEYS {
+            assert!(!dict.contains_key(key), "{key} must be removed by off");
+        }
+        assert_eq!(
+            dict.get("SomeOtherKey").and_then(Value::as_string),
+            Some("keep")
+        );
+
+        // Each mode starts from the previous state without leaking keys.
+        let modes = [
+            ResourceMode::Off,
+            ResourceMode::Auto,
+            ResourceMode::Eco,
+            ResourceMode::Max,
+            ResourceMode::Off,
+        ];
+        for mode in modes {
+            apply_resource_targets(&mut dict, mode);
+            if mode == ResourceMode::Off {
+                assert!(RESOURCE_KEYS.iter().all(|key| !dict.contains_key(*key)));
+            } else {
+                for (key, value) in resource_targets(mode) {
+                    match value {
+                        Some(value) => assert!(value.matches(dict.get(key).unwrap()), "{key}"),
+                        None => assert!(!dict.contains_key(key), "{key}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resource_mode_ids_serialize_for_the_frontend() {
+        assert_eq!(serde_json::to_value(ResourceMode::Off).unwrap(), "off");
+        assert_eq!(serde_json::to_value(ResourceMode::Auto).unwrap(), "auto");
+        assert_eq!(serde_json::to_value(ResourceMode::Eco).unwrap(), "eco");
+        assert_eq!(serde_json::to_value(ResourceMode::Max).unwrap(), "max");
+        assert_eq!(ResourceMode::default(), ResourceMode::Off);
     }
 
     /// Live check against the real `com.google.Chrome` domain. Run explicitly

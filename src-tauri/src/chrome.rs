@@ -1,3 +1,4 @@
+use crate::state::ResourceMode;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -214,6 +215,68 @@ fn installed_version() -> Option<String> {
     (!version.is_empty()).then_some(version)
 }
 
+/// Parses `ps -axo pid=,comm=` output and returns only Chrome renderer PIDs.
+fn renderer_pids_from(processes: &str) -> Vec<u32> {
+    processes
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let pid = parts.next()?.trim().parse::<u32>().ok()?;
+            let command = parts.next()?.trim();
+            command
+                .ends_with("Google Chrome Helper (Renderer)")
+                .then_some(pid)
+        })
+        .collect()
+}
+
+fn renderer_pids() -> Vec<u32> {
+    let output = match Command::new("ps").args(["-axo", "pid=,comm="]).output() {
+        Ok(output) => output,
+        Err(_) => return Vec::new(),
+    };
+    renderer_pids_from(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `-b` moves a process to the Efficiency cores, `-B` to the Performance
+/// cores. `auto` leaves the scheduler untouched.
+fn scheduler_flag(mode: ResourceMode) -> Option<&'static str> {
+    match mode {
+        ResourceMode::Off | ResourceMode::Max => Some("-B"),
+        ResourceMode::Eco => Some("-b"),
+        ResourceMode::Auto => None,
+    }
+}
+
+fn apply_scheduler_to<F>(mode: ResourceMode, pids: &[u32], mut run: F)
+where
+    F: FnMut(&str, u32),
+{
+    let Some(flag) = scheduler_flag(mode) else {
+        return;
+    };
+    for pid in pids {
+        run(flag, *pid);
+    }
+}
+
+fn apply_scheduler_with<F>(mode: ResourceMode, run: F)
+where
+    F: FnMut(&str, u32),
+{
+    apply_scheduler_to(mode, &renderer_pids(), run);
+}
+
+/// Best-effort scheduler hint for already-running renderers. No sudo, no
+/// SIGKILL: if `taskpolicy` refuses a PID, Chromify silently leaves it alone.
+pub fn set_renderer_policy(mode: ResourceMode) {
+    apply_scheduler_with(mode, |flag, pid| {
+        let _ = Command::new("/usr/bin/taskpolicy")
+            .args([flag, "-p", &pid.to_string()])
+            .status();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +347,52 @@ mod tests {
         );
         assert!(args.contains(&"--no-first-run".to_string()));
         assert!(args.contains(&"--no-default-browser-check".to_string()));
+    }
+
+    #[test]
+    fn renderer_pids_include_only_renderer_helpers() {
+        let processes = "\
+  501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+  502 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)
+  503 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (GPU).app/Contents/MacOS/Google Chrome Helper (GPU)
+  504 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)
+";
+        assert_eq!(renderer_pids_from(processes), vec![502, 504]);
+        assert!(renderer_pids_from("  501 /usr/bin/finder\n").is_empty());
+        assert!(renderer_pids_from("").is_empty());
+    }
+
+    #[test]
+    fn scheduler_flags_match_the_resource_modes() {
+        assert_eq!(scheduler_flag(ResourceMode::Off), Some("-B"));
+        assert_eq!(scheduler_flag(ResourceMode::Auto), None);
+        assert_eq!(scheduler_flag(ResourceMode::Eco), Some("-b"));
+        assert_eq!(scheduler_flag(ResourceMode::Max), Some("-B"));
+
+        let pids = [42, 43];
+        let mut eco = Vec::new();
+        apply_scheduler_to(ResourceMode::Eco, &pids, |flag, pid| {
+            eco.push((flag.to_string(), pid));
+        });
+        assert_eq!(
+            eco,
+            vec![("-b".to_string(), 42), ("-b".to_string(), 43)]
+        );
+
+        let mut max = Vec::new();
+        apply_scheduler_to(ResourceMode::Max, &pids, |flag, pid| {
+            max.push((flag.to_string(), pid));
+        });
+        assert_eq!(
+            max,
+            vec![("-B".to_string(), 42), ("-B".to_string(), 43)]
+        );
+
+        let mut auto = Vec::new();
+        apply_scheduler_to(ResourceMode::Auto, &pids, |flag, pid| {
+            auto.push((flag.to_string(), pid));
+        });
+        assert!(auto.is_empty());
     }
 
     #[test]

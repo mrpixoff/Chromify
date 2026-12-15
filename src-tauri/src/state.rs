@@ -18,11 +18,25 @@ pub struct SnapshotBang {
     pub builtin: bool,
 }
 
+/// The four-position Chrome resource mode. `Off` is the default and removes
+/// every resource policy Chromify knows about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceMode {
+    #[default]
+    Off,
+    Auto,
+    Eco,
+    Max,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub policies: Vec<String>,
     pub bangs: Vec<SnapshotBang>,
+    #[serde(default)]
+    pub resource_mode: ResourceMode,
     pub updated_at: i64,
 }
 
@@ -79,6 +93,17 @@ pub fn update_bangs(config: &Path, bangs: Vec<SnapshotBang>) -> Result<(), Strin
 pub fn update_policies(config: &Path, policies: Vec<String>) -> Result<(), String> {
     let mut snapshot = load(config);
     snapshot.policies = policies;
+    snapshot.updated_at = now_secs();
+    save(config, &snapshot)
+}
+
+pub fn load_resource_mode(config: &Path) -> ResourceMode {
+    load(config).resource_mode
+}
+
+pub fn save_resource_mode(config: &Path, mode: ResourceMode) -> Result<(), String> {
+    let mut snapshot = load(config);
+    snapshot.resource_mode = mode;
     snapshot.updated_at = now_secs();
     save(config, &snapshot)
 }
@@ -159,6 +184,31 @@ mod tests {
         let snapshot = load(&config);
         assert!(snapshot.policies.is_empty());
         assert_eq!(snapshot.bangs.len(), 1, "bangs survive a policy update");
+
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn resource_mode_round_trips_and_defaults_to_off() {
+        let config = temp_config("resource-mode");
+        assert_eq!(load_resource_mode(&config), ResourceMode::Off);
+
+        save_resource_mode(&config, ResourceMode::Eco).unwrap();
+        assert_eq!(load_resource_mode(&config), ResourceMode::Eco);
+
+        // Other snapshot fields are preserved when the mode changes.
+        update_bangs(&config, vec![bang("!yt")]).unwrap();
+        save_resource_mode(&config, ResourceMode::Max).unwrap();
+        let snapshot = load(&config);
+        assert_eq!(snapshot.resource_mode, ResourceMode::Max);
+        assert_eq!(snapshot.bangs.len(), 1);
+
+        let raw = fs::read_to_string(config.join(SNAPSHOT_FILE)).unwrap();
+        assert!(raw.contains("\"resourceMode\": \"max\""));
+
+        // Old snapshots without the field still load.
+        fs::write(config.join(SNAPSHOT_FILE), r#"{"policies":[],"bangs":[]}"#).unwrap();
+        assert_eq!(load_resource_mode(&config), ResourceMode::Off);
 
         let _ = fs::remove_dir_all(&config);
     }
