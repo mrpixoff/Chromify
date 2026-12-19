@@ -1,4 +1,5 @@
 mod bangs;
+mod backup;
 mod cache;
 mod chrome;
 mod google_agents;
@@ -87,12 +88,17 @@ pub fn run() {
             bangs::bangs_delete_custom,
             bangs::bangs_export,
             bangs::bangs_import,
+            backup::backup_status,
+            backup::restore_from_backup,
             sync_agent::sync_agent_status,
             sync_agent::set_sync_agent,
             reset_all,
             locale::system_locale,
         ])
         .setup(|app| {
+            // Clean up one-off Chrome profiles that previous runs could not
+            // delete because Chromify exited before the Chrome window closed.
+            let _ = chrome::cleanup_abandoned_ephemeral_profiles();
             #[cfg(target_os = "macos")]
             {
                 use tauri::Manager;

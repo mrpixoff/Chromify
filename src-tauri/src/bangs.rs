@@ -1,3 +1,4 @@
+use crate::backup;
 use crate::profile;
 use crate::state::{self, SnapshotBang};
 use serde::{Deserialize, Serialize};
@@ -67,7 +68,6 @@ static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_FILE: &str = "bangs-managed.json";
 const CUSTOM_FILE: &str = "bangs-custom.json";
 const OVERRIDES_FILE: &str = "bangs-overrides.json";
-const WEB_DATA_BACKUP: &str = "Web Data.bak";
 const EXPORT_FORMAT: &str = "chromify.bangs";
 const EXPORT_VERSION: u32 = 1;
 
@@ -285,55 +285,35 @@ fn read_keywords(db: &Path) -> Result<Vec<KeywordRow>, String> {
         .map_err(|error| format!("Could not read Chrome keywords: {error}"))
 }
 
-/// Reads the database through a throwaway copy so it never locks or observes
-/// Chrome's live writes. The `-wal`/`-shm` sidecars are copied too.
+/// Reads the database through a consistent SQLite Online Backup snapshot so it
+/// never locks or observes Chrome's live writes. A missing, locked or corrupt
+/// database becomes an explicit error instead of an empty keyword list.
 fn read_keywords_copy(db: &Path) -> Result<Vec<KeywordRow>, String> {
     if !db.is_file() {
-        return Ok(Vec::new());
+        return Err("Chrome's Web Data database was not found.".to_string());
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "chromify-webdata-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).map_err(|error| format!("Could not create a temp folder: {error}"))?;
-    let copy = dir.join("Web Data");
-    let result = fs::copy(db, &copy)
-        .map_err(|error| format!("Could not copy Chrome's Web Data: {error}"))
-        .and_then(|_| {
-            for suffix in ["-wal", "-shm"] {
-                let source = db.with_file_name(format!("Web Data{suffix}"));
-                if source.is_file() {
-                    let _ = fs::copy(source, copy.with_file_name(format!("Web Data{suffix}")));
-                }
-            }
-            read_keywords(&copy)
-        });
-    let _ = fs::remove_dir_all(&dir);
-    result
+    let snapshot = backup::snapshot_web_data(db)?;
+    read_keywords(&snapshot.db)
 }
 
 fn missing_at_for(
     root: &Path,
     config: &Path,
     selected: &profile::ActiveProfile,
-) -> Vec<SnapshotBang> {
+) -> Result<Vec<SnapshotBang>, String> {
     let snapshot = state::load(config);
     if snapshot.bangs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let existing = read_keywords_copy(&web_data_path_for(root, selected)).unwrap_or_default();
-    snapshot
+    let existing = read_keywords_copy(&web_data_path_for(root, selected))?;
+    Ok(snapshot
         .bangs
         .into_iter()
         .filter(|bang| !existing.iter().any(|row| row.keyword == bang.keyword))
-        .collect()
+        .collect())
 }
 
-fn missing_at(root: &Path, config: &Path) -> Vec<SnapshotBang> {
+fn missing_at(root: &Path, config: &Path) -> Result<Vec<SnapshotBang>, String> {
     missing_at_for(root, config, &profile::active_profile(root))
 }
 
@@ -349,7 +329,8 @@ fn save_managed(config: &Path, managed: &Managed) -> Result<(), String> {
     let path = config.join(MANAGED_FILE);
     let raw = serde_json::to_string_pretty(managed)
         .map_err(|error| format!("Could not encode the managed list: {error}"))?;
-    fs::write(path, raw).map_err(|error| format!("Could not save the managed list: {error}"))
+    state::write_atomic(&path, raw.as_bytes())
+        .map_err(|error| format!("Could not save the managed list: {error}"))
 }
 
 fn load_custom(config: &Path) -> Vec<CustomBang> {
@@ -364,7 +345,8 @@ fn save_custom(config: &Path, custom: &[CustomBang]) -> Result<(), String> {
     let path = config.join(CUSTOM_FILE);
     let raw = serde_json::to_string_pretty(custom)
         .map_err(|error| format!("Could not encode custom search engines: {error}"))?;
-    fs::write(path, raw).map_err(|error| format!("Could not save custom search engines: {error}"))
+    state::write_atomic(&path, raw.as_bytes())
+        .map_err(|error| format!("Could not save custom search engines: {error}"))
 }
 
 fn load_overrides(config: &Path) -> Vec<BangOverride> {
@@ -379,7 +361,8 @@ fn save_overrides(config: &Path, overrides: &[BangOverride]) -> Result<(), Strin
     let path = config.join(OVERRIDES_FILE);
     let raw = serde_json::to_string_pretty(overrides)
         .map_err(|error| format!("Could not encode bang overrides: {error}"))?;
-    fs::write(path, raw).map_err(|error| format!("Could not save bang overrides: {error}"))
+    state::write_atomic(&path, raw.as_bytes())
+        .map_err(|error| format!("Could not save bang overrides: {error}"))
 }
 
 fn compose(overrides: &[BangOverride], custom: &[CustomBang]) -> Vec<BangDef> {
@@ -435,8 +418,8 @@ fn new_custom_id() -> String {
     format!("custom-{stamp}-{counter}")
 }
 
-fn backup_available(config: &Path) -> bool {
-    config.join(WEB_DATA_BACKUP).is_file()
+fn backup_available(config: &Path, selected: &profile::ActiveProfile) -> bool {
+    backup::web_data_available(config, selected)
 }
 
 fn ensure_backup_for(
@@ -444,29 +427,21 @@ fn ensure_backup_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<(), String> {
-    let path = config.join(WEB_DATA_BACKUP);
-    if path.is_file() {
-        return Ok(());
-    }
     let source = web_data_path_for(root, selected);
-    if !source.is_file() {
-        return Err("Chrome's Web Data database was not found.".to_string());
-    }
-    fs::copy(&source, &path)
-        .map(|_| ())
-        .map_err(|error| format!("Could not back up Chrome's Web Data: {error}"))
+    backup::ensure_web_data_backup(config, selected, &source)?;
+    Ok(())
 }
 
 fn status_at_for(
     root: &Path,
     config: &Path,
     selected: &profile::ActiveProfile,
-) -> BangsStatus {
+) -> Result<BangsStatus, String> {
     let db = web_data_path_for(root, selected);
-    let existing = read_keywords_copy(&db).unwrap_or_default();
+    let existing = read_keywords_copy(&db)?;
     let existing_keywords: Vec<&str> = existing.iter().map(|row| row.keyword.as_str()).collect();
     let managed = load_managed(config);
-    let missing = missing_at_for(root, config, selected);
+    let missing = missing_at_for(root, config, selected)?;
 
     let bangs: Vec<BangState> = all_bangs(config)
         .into_iter()
@@ -482,19 +457,19 @@ fn status_at_for(
         })
         .collect();
 
-    BangsStatus {
+    Ok(BangsStatus {
         bangs,
         chrome_running: !isolated() && chrome_running(),
-        backup_available: backup_available(config),
+        backup_available: backup_available(config, selected),
         managed_count: managed.rows.len(),
         profile_name: selected.name.clone(),
         missing_keywords: missing.iter().map(|bang| bang.keyword.clone()).collect(),
         missing_count: missing.len(),
-    }
+    })
 }
 
 #[cfg(test)]
-fn status_at(root: &Path, config: &Path) -> BangsStatus {
+fn status_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
     status_at_for(root, config, &profile::active_profile(root))
 }
 
@@ -606,7 +581,7 @@ fn apply_at_for(
         .collect();
     let _ = state::update_bangs(config, snapshot);
 
-    Ok(status_at_for(root, config, selected))
+    status_at_for(root, config, selected)
 }
 
 #[cfg(test)]
@@ -641,7 +616,7 @@ fn reset_at_for(
     save_managed(config, &Managed::default())?;
     let _ = state::update_bangs(config, Vec::new());
     let _ = state::clear_sync_state(config);
-    Ok(status_at_for(root, config, selected))
+    status_at_for(root, config, selected)
 }
 
 #[cfg(test)]
@@ -687,7 +662,7 @@ fn validate_url(raw: &str) -> Result<String, String> {
 pub fn bangs_status(profile_dir: Option<String>) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
     let selected = profile::select(&root, profile_dir.as_deref());
-    Ok(status_at_for(&root, &config_dir()?, &selected))
+    status_at_for(&root, &config_dir()?, &selected)
 }
 
 #[tauri::command]
@@ -717,7 +692,7 @@ pub fn bangs_add_custom(
 
     let root = chrome_root()?;
     let selected = profile::select(&root, profile_dir.as_deref());
-    Ok(status_at_for(&root, &config, &selected))
+    status_at_for(&root, &config, &selected)
 }
 
 #[tauri::command]
@@ -883,7 +858,7 @@ fn edit_at(
         },
     )?;
 
-    Ok(status_at_for(root, config, selected))
+    status_at_for(root, config, selected)
 }
 
 fn delete_custom_at(
@@ -908,7 +883,7 @@ fn delete_custom_at(
     }
 
     remove_managed_row(root, config, selected, &removed.keyword)?;
-    Ok(status_at_for(root, config, selected))
+    status_at_for(root, config, selected)
 }
 
 fn export_at(
@@ -916,7 +891,7 @@ fn export_at(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<String, String> {
-    let status = status_at_for(root, config, selected);
+    let status = status_at_for(root, config, selected)?;
     let bangs: Vec<BundleBang> = status
         .bangs
         .into_iter()
@@ -1037,7 +1012,7 @@ fn import_at(
         state::update_bangs(config, snapshot.bangs)?;
     }
 
-    Ok(status_at_for(root, config, selected))
+    status_at_for(root, config, selected)
 }
 
 #[tauri::command]
@@ -1163,7 +1138,7 @@ where
         crate::chrome::wait_until_closed(timeout, &is_running)?;
     }
 
-    let missing = missing_at_for(root, config, selected);
+    let missing = missing_at_for(root, config, selected)?;
     let restored = restore_rows_at_for(root, config, selected, &missing)?;
     let _ = state::clear_sync_state(config);
 
@@ -1223,12 +1198,12 @@ pub fn bangs_restore_missing(profile_dir: Option<String>) -> Result<BangsStatus,
     let config = config_dir()?;
     let selected = profile::select(&root, profile_dir.as_deref());
     restore_missing_for(&root, &config, &selected)?;
-    Ok(status_at_for(&root, &config, &selected))
+    status_at_for(&root, &config, &selected)
 }
 
 /// Missing snapshot bangs, read through a temporary copy of `Web Data`.
 pub fn missing_bangs() -> Result<Vec<SnapshotBang>, String> {
-    Ok(missing_at(&chrome_root()?, &config_dir()?))
+    missing_at(&chrome_root()?, &config_dir()?)
 }
 
 #[cfg(test)]
@@ -1389,7 +1364,7 @@ mod tests {
         )
         .unwrap();
 
-        let status = status_at(&root, &config);
+        let status = status_at(&root, &config).unwrap();
         assert!(status.bangs.iter().any(|bang| bang.id == "custom-1" && !bang.builtin));
 
         apply_at(&root, &config, &["custom-1".to_string()]).unwrap();
@@ -1722,6 +1697,37 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_or_missing_web_data_returns_an_explicit_error() {
+        let (root, config) = temp_dirs("unreadable");
+        let db = web_data_path(&root);
+        state::update_bangs(
+            &config,
+            vec![SnapshotBang {
+                id: "yt".to_string(),
+                keyword: "!yt".to_string(),
+                name: "YouTube".to_string(),
+                url: "https://www.youtube.com/results?search_query={searchTerms}".to_string(),
+                builtin: true,
+            }],
+        )
+        .unwrap();
+
+        fs::write(&db, b"this is not a sqlite database").unwrap();
+        let corrupt = status_at(&root, &config);
+        assert!(corrupt.is_err(), "a corrupt database must not look like 0 keywords");
+        assert!(apply_at(&root, &config, &["yt".to_string()]).is_err());
+        assert!(missing_at(&root, &config).is_err());
+
+        fs::remove_file(&db).unwrap();
+        let missing = status_at(&root, &config);
+        assert!(missing.is_err(), "a missing database must not look like 0 keywords");
+        let message = missing.unwrap_err();
+        assert!(message.contains("not found"), "unexpected error: {message}");
+
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
     fn status_marks_pre_existing_user_keywords_as_selected() {
         let (root, config) = temp_dirs("preexisting");
         run_sql(
@@ -1729,7 +1735,7 @@ mod tests {
             "INSERT INTO keywords (short_name, keyword, favicon_url, url, safe_for_autoreplace, is_active) VALUES ('Mine YT', '!yt', '', 'https://example.com/?q={searchTerms}', 0, 1);",
         )
         .unwrap();
-        let status = status_at(&root, &config);
+        let status = status_at(&root, &config).unwrap();
         let yt = status.bangs.iter().find(|bang| bang.id == "yt").unwrap();
         assert!(yt.selected);
     }
@@ -1740,7 +1746,7 @@ mod tests {
         apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
 
         run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!yt';").unwrap();
-        let missing = missing_at(&root, &config);
+        let missing = missing_at(&root, &config).unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].keyword, "!yt");
 
@@ -1759,7 +1765,7 @@ mod tests {
         let after = keywords(&root);
         assert!(after.contains(&"!yt".to_string()));
         assert!(after.contains(&"!gh".to_string()));
-        assert!(missing_at(&root, &config).is_empty());
+        assert!(missing_at(&root, &config).unwrap().is_empty());
     }
 
     #[test]
@@ -1788,7 +1794,7 @@ mod tests {
         apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
         run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!gh';").unwrap();
 
-        let status = status_at(&root, &config);
+        let status = status_at(&root, &config).unwrap();
         assert_eq!(status.missing_count, 1);
         assert_eq!(status.missing_keywords, vec!["!gh".to_string()]);
     }

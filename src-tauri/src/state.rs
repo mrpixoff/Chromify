@@ -1,10 +1,72 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_FILE: &str = "profile-state.json";
 const SYNC_STATE_FILE: &str = "sync-check-state.json";
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `bytes` to `path` atomically: a uniquely named temporary file in the
+/// same directory is written, flushed to disk, given the existing file's
+/// permissions and then renamed over the destination. A reader never sees a
+/// half-written file, and a failed write leaves the original untouched.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| format!("Path has no parent folder: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("Path has no file name: {}", path.display()))?
+        .to_string_lossy();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{name}.tmp-{}-{stamp}-{counter}",
+        std::process::id()
+    ));
+    let existing_permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+
+    let result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("Could not create temporary file {}: {error}", temp.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("Could not write {}: {error}", temp.display()))?;
+        file.flush()
+            .map_err(|error| format!("Could not flush {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("Could not sync {}: {error}", temp.display()))?;
+        if let Some(permissions) = existing_permissions {
+            fs::set_permissions(&temp, permissions).map_err(|error| {
+                format!("Could not preserve permissions for {}: {error}", path.display())
+            })?;
+        }
+        fs::rename(&temp, path)
+            .map_err(|error| format!("Could not replace {}: {error}", path.display()))?;
+        // Best effort: make the rename durable too.
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
 
 /// A bang as it was selected the last time Chromify applied the list.
 /// Kept even after the keyword disappears from Chrome so it can be restored.
@@ -80,7 +142,7 @@ pub fn save(config: &Path, snapshot: &Snapshot) -> Result<(), String> {
     let path = config.join(SNAPSHOT_FILE);
     let raw = serde_json::to_string_pretty(snapshot)
         .map_err(|error| format!("Could not encode the snapshot: {error}"))?;
-    fs::write(path, raw).map_err(|error| format!("Could not save the snapshot: {error}"))
+    write_atomic(&path, raw.as_bytes()).map_err(|error| format!("Could not save the snapshot: {error}"))
 }
 
 pub fn update_bangs(config: &Path, bangs: Vec<SnapshotBang>) -> Result<(), String> {
@@ -118,7 +180,7 @@ pub fn load_sync_state(config: &Path) -> SyncState {
 pub fn save_sync_state(config: &Path, state: &SyncState) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(state)
         .map_err(|error| format!("Could not encode the sync state: {error}"))?;
-    fs::write(config.join(SYNC_STATE_FILE), raw)
+    write_atomic(&config.join(SYNC_STATE_FILE), raw.as_bytes())
         .map_err(|error| format!("Could not save the sync state: {error}"))
 }
 
@@ -225,5 +287,39 @@ mod tests {
         assert!(should_notify(Some("!gh"), "!yt"));
         assert!(!should_notify(Some("!yt"), "!yt"));
         assert!(!should_notify(Some("!yt"), ""));
+    }
+
+    #[test]
+    fn atomic_write_replaces_contents_and_leaves_no_temp_files() {
+        let config = temp_config("atomic");
+        let path = config.join("own.json");
+        write_atomic(&path, b"first").unwrap();
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+
+        let leftovers: Vec<String> = fs::read_dir(&config)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = temp_config("atomic-mode");
+        let path = config.join("own.json");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_atomic(&path, b"new").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&config);
     }
 }

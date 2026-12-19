@@ -28,8 +28,11 @@ pub struct ProfileInfo {
     pub active: bool,
 }
 
-fn profile_dir_name(name: &str) -> bool {
-    name == "Default" || name.starts_with("Profile ")
+pub(crate) fn profile_dir_name(name: &str) -> bool {
+    name == "Default"
+        || name
+            .strip_prefix("Profile ")
+            .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn first_profile_dir(root: &Path) -> Option<String> {

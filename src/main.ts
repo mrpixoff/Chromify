@@ -7,6 +7,7 @@ import {
   editBang,
   exportBangs,
   getBangs,
+  getBackupStatus,
   getCacheStatus,
   getChromeStatus,
   getDockIcons,
@@ -25,6 +26,7 @@ import {
   resetAll,
   resetBangs,
   resetPermissions,
+  restoreFromBackup,
   restoreMissingBangs,
   restartChrome,
   restoreIcon,
@@ -34,6 +36,7 @@ import {
   setResourceMode,
   setSyncAgent,
   type BangsStatus,
+  type BackupStatus,
   type CacheStatus,
   type ChromeStatus,
   type GoogleAgentsStatus,
@@ -191,6 +194,9 @@ let googleAgents: GoogleAgentsStatus | null = null;
 let agentsBusy = false;
 let permissionsStatus: PermissionsStatus | null = null;
 let permissionBusy = false;
+let backupStatus: BackupStatus | null = null;
+let backupBusy = false;
+let bangsError: string | null = null;
 let editingBangId: string | null = null;
 let policyBusy: string | null = null;
 let cacheBusy = false;
@@ -669,6 +675,29 @@ function template(): string {
         </div>
       </section>
 
+      <section class="glass group group--backup">
+        <div class="group-header">
+          <h2 class="group-title-line">
+            <span data-i18n="backup.title"></span>
+            ${hint("backup.tip")}
+          </h2>
+        </div>
+        <div class="group-body">
+          <div class="setting-row">
+            <div class="setting-row__text">
+              <span class="setting-title" data-i18n="backup.row"></span>
+              <span class="setting-meta" data-i18n="backup.meta"></span>
+            </div>
+            <button class="button" id="restore-backup" type="button" disabled>
+              <span id="restore-backup-label" data-i18n="backup.action"></span>
+            </button>
+          </div>
+        </div>
+        <div class="group-footer">
+          <span class="group-note" id="backup-note"></span>
+        </div>
+      </section>
+
       <section class="glass group">
         <div class="group-header">
           <h2 data-i18n="reset.title"></h2>
@@ -1040,7 +1069,12 @@ function renderBangs(): void {
       !query || bang.name.toLowerCase().includes(query) || bang.keyword.toLowerCase().includes(query),
   );
 
-  if (visible.length === 0) {
+  if (bangsError) {
+    const empty = document.createElement("p");
+    empty.className = "bang-empty";
+    empty.textContent = t("bangs.unavailable");
+    list.append(empty);
+  } else if (visible.length === 0) {
     const empty = document.createElement("p");
     empty.className = "bang-empty";
     empty.textContent = t("bangs.empty");
@@ -1151,9 +1185,13 @@ function renderBangs(): void {
     }
   }
 
-  if (count) count.textContent = interpolate(t("bangs.count"), { count: String(selectedBangs.size) });
+  if (count) {
+    count.textContent = bangsError
+      ? ""
+      : interpolate(t("bangs.count"), { count: String(selectedBangs.size) });
+  }
 
-  const missing = bangs?.missingCount ?? 0;
+  const missing = bangsError ? 0 : bangs?.missingCount ?? 0;
   const banner = document.querySelector<HTMLElement>("#restore-banner");
   if (banner) {
     banner.hidden = missing === 0;
@@ -1193,8 +1231,12 @@ function renderBangs(): void {
   const running = bangs?.chromeRunning ?? false;
   const note = document.querySelector<HTMLElement>("#bangs-note");
   if (note) {
-    note.textContent = running ? t("bangs.running") : t("bangs.ready");
-    note.classList.toggle("is-warning", running);
+    note.textContent = bangsError
+      ? interpolate(t("bangs.readError"), { error: bangsError })
+      : running
+        ? t("bangs.running")
+        : t("bangs.ready");
+    note.classList.toggle("is-warning", running || bangsError !== null);
   }
 
   const apply = document.querySelector<HTMLButtonElement>("#bangs-apply");
@@ -1289,6 +1331,63 @@ function renderPermissions(): void {
   }
   if (resetLabel) {
     resetLabel.textContent = permissionBusy ? t("permissions.resetting") : t("permissions.reset");
+  }
+}
+
+function renderBackup(): void {
+  const note = document.querySelector<HTMLElement>("#backup-note");
+  const button = document.querySelector<HTMLButtonElement>("#restore-backup");
+  const label = document.querySelector<HTMLElement>("#restore-backup-label");
+  const preferences = backupStatus?.preferencesAvailable ?? false;
+  const webData = backupStatus?.webDataAvailable ?? false;
+  const available = preferences || webData;
+  const running = backupStatus?.chromeRunning ?? false;
+
+  if (note) {
+    if (!backupStatus) {
+      note.textContent = "";
+    } else if (running) {
+      note.textContent = t("backup.running");
+    } else if (!available) {
+      note.textContent = t("backup.none");
+    } else {
+      note.textContent = interpolate(t("backup.available"), { name: backupStatus.profileName });
+    }
+    note.classList.toggle("is-warning", running || !available);
+  }
+  if (button) {
+    button.disabled = backupBusy || !available || running;
+    button.classList.toggle("is-busy", backupBusy);
+  }
+  if (label) {
+    label.textContent = backupBusy ? t("backup.restoring") : t("backup.action");
+  }
+}
+
+async function loadBackup(): Promise<void> {
+  try {
+    backupStatus = await getBackupStatus(profileDir());
+  } catch {
+    backupStatus = null;
+  }
+  renderBackup();
+}
+
+async function handleRestoreBackup(): Promise<void> {
+  if (backupBusy) return;
+  backupBusy = true;
+  renderBackup();
+  try {
+    await restoreFromBackup(profileDir());
+    showToast(t("backup.restored"), "success");
+    await Promise.all([loadBangs(true), loadPermissions(), loadBackup()]);
+    await refreshChrome();
+  } catch (error) {
+    showToast(interpolate(t("backup.error"), { error: errorMessage(error) }), "error");
+    await loadBackup();
+  } finally {
+    backupBusy = false;
+    renderBackup();
   }
 }
 
@@ -1409,14 +1508,19 @@ async function loadSyncAgent(): Promise<void> {
   renderBangs();
 }
 
-async function loadBangs(syncSelection = false): Promise<void> {  try {
+async function loadBangs(syncSelection = false): Promise<void> {
+  try {
     const first = bangs === null;
     bangs = await getBangs(profileDir());
+    bangsError = null;
     if (syncSelection || first) {
       selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
     }
   } catch (error) {
-    showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
+    // Never show a failed read as “0 keywords”: surface the real error.
+    bangs = null;
+    bangsError = errorMessage(error);
+    showToast(interpolate(t("bangs.error"), { error: bangsError }), "error");
   }
   renderBangs();
 }
@@ -1657,7 +1761,7 @@ async function selectProfile(dir: string): Promise<void> {
   profileBusy = true;
   renderProfiles();
   try {
-    await Promise.all([loadCache(), loadBangs(true), loadPermissions()]);
+    await Promise.all([loadCache(), loadBangs(true), loadPermissions(), loadBackup()]);
   } finally {
     profileBusy = false;
     renderProfiles();
@@ -1924,6 +2028,9 @@ function bindEvents(): void {
     });
   }
 
+  document.querySelector<HTMLButtonElement>("#restore-backup")?.addEventListener("click", () => {
+    void handleRestoreBackup();
+  });
   document.querySelector<HTMLButtonElement>("#permissions-reset")?.addEventListener("click", () => {
     void handleResetPermissions();
   });
@@ -2062,6 +2169,7 @@ function bindEvents(): void {
       void loadCache();
       void loadBangs();
       void loadPermissions();
+      void loadBackup();
     }
   });
 }
@@ -2086,6 +2194,7 @@ async function boot(): Promise<void> {
     loadCache(),
     loadBangs(),
     loadPermissions(),
+    loadBackup(),
     loadSyncAgent(),
   ]);
   statusTimer = window.setInterval(() => {

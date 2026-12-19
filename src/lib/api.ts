@@ -114,6 +114,19 @@ export interface BangsStatus {
   missingKeywords: string[];
 }
 
+export interface BackupStatus {
+  preferencesAvailable: boolean;
+  webDataAvailable: boolean;
+  chromeRunning: boolean;
+  profileName: string;
+}
+
+export interface RestoreOutcome {
+  preferencesRestored: boolean;
+  webDataRestored: boolean;
+  safetyBackup: string | null;
+}
+
 interface TauriInternals {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 }
@@ -342,6 +355,23 @@ export async function revokePermission(
 export async function resetPermissions(profileDir?: string): Promise<PermissionsStatus> {
   if (!isTauri()) throw new Error("Site permissions are available in the desktop app.");
   return invoke<PermissionsStatus>("permissions_reset", { profileDir });
+}
+
+export async function getBackupStatus(profileDir?: string): Promise<BackupStatus> {
+  if (!isTauri()) {
+    return {
+      preferencesAvailable: false,
+      webDataAvailable: false,
+      chromeRunning: false,
+      profileName: "",
+    };
+  }
+  return invoke<BackupStatus>("backup_status", { profileDir });
+}
+
+export async function restoreFromBackup(profileDir?: string): Promise<RestoreOutcome> {
+  if (!isTauri()) throw new Error("Backups are available in the desktop app.");
+  return invoke<RestoreOutcome>("restore_from_backup", { profileDir });
 }
 
 export async function getGoogleAgents(): Promise<GoogleAgentsStatus> {

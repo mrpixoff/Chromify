@@ -1,0 +1,52 @@
+{
+  "browser": {
+    "has_seen_welcome_page": true
+  },
+  "profile": {
+    "name": "Main",
+    "exit_type": "Normal",
+    "exited_cleanly": true,
+    "content_settings": {
+      "pref_version": 1,
+      "exceptions": {
+        "autoplay": {
+          "https://media.example:443,*": {
+            "last_modified": "13400112233445566",
+            "setting": 1
+          }
+        },
+        "geolocation": {
+          "https://maps.example:443,*": {
+            "last_modified": "13400112233445567",
+            "setting": 1
+          }
+        },
+        "media_stream_camera": {
+          "[*.]meet.example,*": {
+            "last_modified": "13400112233445568",
+            "setting": 1
+          }
+        },
+        "media_stream_mic": {
+          "https://meet.example:443,*": {
+            "last_modified": "13400112233445569",
+            "setting": 1
+          }
+        },
+        "notifications": {
+          "https://blocked.example:443,*": {
+            "last_modified": "13400112233445570",
+            "setting": 2
+          },
+          "https://news.example:443,*": {
+            "last_modified": "13400112233445571",
+            "setting": 1
+          }
+        }
+      }
+    }
+  },
+  "session": {
+    "restore_on_startup": 1
+  }
+}

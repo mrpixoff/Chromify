@@ -17,6 +17,7 @@ Chromify gathers the settings worth changing into one compact window: four Chrom
 - **More privacy switches.** Block WebRTC IP leaks (`WebRtcIPHandling`), block notification prompts and block geolocation prompts — each an independent policy with its own `?` explanation.
 - **Google background agents.** Shows how many Google updater LaunchAgents are active or disabled and turns them off reversibly (`.plist` → `.plist.disabled`, unloaded from `launchd`). **Reset All** brings them back.
 - **Site permission audit.** Lists sites you allowed to use notifications, location, microphone or camera as compact tags, lets you revoke one site with `×`, and clears all grants in one click. Works while Chrome is closed and keeps a `Preferences.bak` backup.
+- **Backups & restore.** Chromify keeps a per-profile backup of `Preferences` and `Web Data` in `~/.config/chromify/backups/<profile>/` before the first change. The **Restore from backup** button puts them back while Chrome is closed and saves a safety copy of the current state first.
 - **One-off window.** Opens an isolated Chrome window with a throwaway profile in `/tmp`; the folder deletes itself when that window closes. Your main tabs and profile are untouched.
 - **Profile picker.** When there is more than one Chrome profile, choose which one Chromify reads and writes; cache, `!bangs` and permissions follow the selection.
 - **Better `!bangs`.** Edit any keyword inline (change the key, name or URL — for example `!ya` → `!y`), delete custom entries, and export/import the whole list as JSON.
@@ -89,12 +90,13 @@ Some ignored Rust tests run against copies of a real profile. Useful variables:
 
 Use **Reset All** in Chromify. It removes every policy key Chromify added, returns the resource mode to Off, deletes only its own keyword rows, reloads disabled Google agents, unloads and removes the LaunchAgent, and restores the native Chrome icon.
 
-Before the first policy change Chromify saves a backup to `~/.config/chromify/backup.plist`; before editing keywords, permissions or the icon it keeps `Web Data.bak`, `Preferences.bak` and icon backups. To remove the app completely, run Reset All, quit Chromify, delete `/Applications/Chromify.app` and optionally delete `~/.config/chromify`.
+Before the first policy change Chromify saves a backup to `~/.config/chromify/backup.plist`; before editing keywords, permissions or the icon it keeps per-profile `Web Data.bak`, `Preferences.bak` in `~/.config/chromify/backups/<profile>/` and icon backups. To remove the app completely, run Reset All, quit Chromify, delete `/Applications/Chromify.app` and optionally delete `~/.config/chromify`.
 
 ## Project layout
 
 ```
 src/                          TypeScript frontend and EN/RU dictionaries
+src-tauri/src/backup.rs       per-profile backups, SQLite snapshots and restore
 src-tauri/src/icon.rs         squircle rendering and native icon apply/restore
 src-tauri/src/policies.rs     policies, resource modes, backup and reset
 src-tauri/src/chrome.rs       status, restart, renderer scheduling, ephemeral window
@@ -131,6 +133,7 @@ Chromify собирает полезные настройки в одном ко
 - **Больше приватности.** Защита от утечки IP через WebRTC (`WebRtcIPHandling`), запрет запросов уведомлений и запрет запросов геолокации — независимые политики, у каждой своя подсказка `?`.
 - **Фоновые агенты Google.** Показывает, сколько LaunchAgent-агентов обновления Google активно или отключено, и обратимо выключает их (`.plist` → `.plist.disabled`, выгрузка из `launchd`). **«Сбросить всё»** возвращает их обратно.
 - **Аудит разрешений сайтов.** Показывает сайты, которым разрешены уведомления, геолокация, микрофон или камера, компактными тегами. Разрешение одного сайта отзывается крестиком `×`, все выданные разрешения снимаются одной кнопкой. Работает при закрытом Chrome и хранит резервную копию `Preferences.bak`.
+- **Бэкапы и восстановление.** Перед первым изменением Chromify сохраняет отдельный бэкап `Preferences` и `Web Data` для каждого профиля в `~/.config/chromify/backups/<профиль>/`. Кнопка **«Восстановить из бэкапа»** возвращает их при закрытом Chrome и сначала сохраняет страховочную копию текущего состояния.
 - **Одноразовое чистое окно.** Открывает отдельное окно Chrome с временным профилем в `/tmp`; папка удаляется сама, когда окно закрывается. Ваши вкладки и основной профиль не затрагиваются.
 - **Выбор профиля.** Если в Chrome больше одного профиля, можно выбрать, какой из них читает и изменяет Chromify; кэш, `!бэнги` и разрешения следуют за выбором.
 - **Удобные `!бэнги`.** Любой ключ редактируется прямо в списке (ключ, название, URL — например, `!ya` → `!y`), свои записи можно удалять, а весь список — экспортировать и импортировать в JSON.
@@ -203,12 +206,13 @@ npx tauri build
 
 Нажмите **«Сбросить всё»** в Chromify. Приложение удалит все добавленные им ключи политик, вернёт режим ресурсов в «Выкл», удалит только свои строки поисковых ключей, снова включит отключённых агентов Google, выгрузит и удалит LaunchAgent и вернёт родную иконку Chrome.
 
-Перед первым изменением политик Chromify сохраняет резервную копию в `~/.config/chromify/backup.plist`; перед правкой ключей, разрешений и иконки — `Web Data.bak`, `Preferences.bak` и копии иконки. Чтобы удалить приложение полностью, нажмите «Сбросить всё», закройте Chromify, удалите `/Applications/Chromify.app` и при желании `~/.config/chromify`.
+Перед первым изменением политик Chromify сохраняет резервную копию в `~/.config/chromify/backup.plist`; перед правкой ключей, разрешений и иконки — `Web Data.bak`, `Preferences.bak` для каждого профиля в `~/.config/chromify/backups/<профиль>/` и копии иконки. Чтобы удалить приложение полностью, нажмите «Сбросить всё», закройте Chromify, удалите `/Applications/Chromify.app` и при желании `~/.config/chromify`.
 
 ## Структура проекта
 
 ```
 src/                          фронтенд на TypeScript и словари EN/RU
+src-tauri/src/backup.rs       бэкапы по профилям, SQLite-снапшоты и восстановление
 src-tauri/src/icon.rs         отрисовка сквиркла, установка и возврат иконки
 src-tauri/src/policies.rs     политики, режимы ресурсов, бекап и сброс
 src-tauri/src/chrome.rs       статус, перезапуск, планировщик рендеров, эфемерное окно

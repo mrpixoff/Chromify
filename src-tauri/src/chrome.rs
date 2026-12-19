@@ -1,4 +1,4 @@
-use crate::state::ResourceMode;
+use crate::state::{self, ResourceMode};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CHROME_APP: &str = "/Applications/Google Chrome.app";
 const CHROME_BINARY: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const EPHEMERAL_PREFIX: &str = "chromify-ephemeral";
+const EPHEMERAL_TRACK_FILE: &str = "ephemeral-profiles.json";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +72,122 @@ where
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn track_file(config: &Path) -> PathBuf {
+    config.join(EPHEMERAL_TRACK_FILE)
+}
+
+fn load_tracked_ephemeral(file: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|list| list.into_iter().map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+fn save_tracked_ephemeral(file: &Path, dirs: &[PathBuf]) -> Result<(), String> {
+    if dirs.is_empty() {
+        return match fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Could not clear the ephemeral list: {error}")),
+        };
+    }
+    let list: Vec<String> = dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect();
+    let raw = serde_json::to_string_pretty(&list)
+        .map_err(|error| format!("Could not encode the ephemeral list: {error}"))?;
+    state::write_atomic(file, raw.as_bytes())
+        .map_err(|error| format!("Could not save the ephemeral list: {error}"))
+}
+
+fn track_ephemeral(config: &Path, dir: &Path) {
+    let file = track_file(config);
+    let mut dirs = load_tracked_ephemeral(&file);
+    if !dirs.iter().any(|tracked| tracked == dir) {
+        dirs.push(dir.to_path_buf());
+        let _ = save_tracked_ephemeral(&file, &dirs);
+    }
+}
+
+fn untrack_ephemeral(config: &Path, dir: &Path) {
+    let file = track_file(config);
+    let mut dirs = load_tracked_ephemeral(&file);
+    let before = dirs.len();
+    dirs.retain(|tracked| tracked != dir);
+    if dirs.len() != before {
+        let _ = save_tracked_ephemeral(&file, &dirs);
+    }
+}
+
+fn is_ephemeral_under(base: &Path, dir: &Path) -> bool {
+    let prefix = format!("{EPHEMERAL_PREFIX}-");
+    dir.parent() == Some(base)
+        && dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&prefix))
+}
+
+/// True when a `ps -axo command=` line belongs to a Chrome process started
+/// with this throwaway profile.
+fn args_use_profile(processes: &str, dir: &Path) -> bool {
+    let needle = format!("--user-data-dir={}", dir.display());
+    processes.lines().any(|line| {
+        (line.contains("Google Chrome") || line.contains("chrome"))
+            && line.split_whitespace().any(|arg| arg == needle)
+    })
+}
+
+fn process_uses_profile(dir: &Path) -> bool {
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+        // If process state cannot be inspected, keep the folder rather than
+        // deleting a profile Chrome may still be using.
+        return true;
+    };
+    args_use_profile(&String::from_utf8_lossy(&output.stdout), dir)
+}
+
+/// Deletes tracked ephemeral profiles that no Chrome process is using anymore.
+/// Entries that are still in use stay tracked for a later start.
+fn cleanup_abandoned_in<F>(base: &Path, config: &Path, in_use: F) -> usize
+where
+    F: Fn(&Path) -> bool,
+{
+    let file = track_file(config);
+    let tracked = load_tracked_ephemeral(&file);
+    let mut kept = Vec::new();
+    let mut removed = 0;
+    for dir in tracked {
+        if !is_ephemeral_under(base, &dir) {
+            // Ignore anything that is not a direct child of the temp folder.
+            continue;
+        }
+        if in_use(&dir) {
+            kept.push(dir);
+            continue;
+        }
+        if dir.exists() {
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => removed += 1,
+                Err(_) => kept.push(dir),
+            }
+        }
+    }
+    let _ = save_tracked_ephemeral(&file, &kept);
+    removed
+}
+
+/// Called once on app start. A still-running ephemeral Chrome window keeps its
+/// profile for the next start; folders Chrome already left are removed.
+pub fn cleanup_abandoned_ephemeral_profiles() -> usize {
+    let Ok(config) = state::config_dir() else {
+        return 0;
+    };
+    cleanup_abandoned_in(Path::new("/tmp"), &config, process_uses_profile)
+}
+
 fn launch_ephemeral_blocking() -> Result<String, String> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -80,19 +197,30 @@ fn launch_ephemeral_blocking() -> Result<String, String> {
     fs::create_dir_all(&dir)
         .map_err(|error| format!("could not create the ephemeral profile: {error}"))?;
 
-    let mut child = Command::new("open")
-        .args(ephemeral_args(&dir))
-        .spawn()
-        .map_err(|error| {
+    let tracked_config = state::config_dir().ok();
+    if let Some(config) = &tracked_config {
+        track_ephemeral(config, &dir);
+    }
+
+    let mut child = match Command::new("open").args(ephemeral_args(&dir)).spawn() {
+        Ok(child) => child,
+        Err(error) => {
             let _ = fs::remove_dir_all(&dir);
-            format!("could not open Google Chrome: {error}")
-        })?;
+            if let Some(config) = &tracked_config {
+                untrack_ephemeral(config, &dir);
+            }
+            return Err(format!("could not open Google Chrome: {error}"));
+        }
+    };
 
     let cleanup_dir = dir.clone();
     thread::spawn(move || {
-        cleanup_when(cleanup_dir, move || {
+        cleanup_when(cleanup_dir.clone(), move || {
             let _ = child.wait();
         });
+        if let Some(config) = &tracked_config {
+            untrack_ephemeral(config, &cleanup_dir);
+        }
     });
 
     Ok(dir.to_string_lossy().into_owned())
@@ -411,5 +539,64 @@ mod tests {
         assert!(waited.get());
         assert!(!dir.exists(), "the ephemeral folder must be removed");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn abandoned_ephemeral_profiles_are_cleaned_and_in_use_ones_kept() {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-ephemeral-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let temp_root = base.join("tmp");
+        let config = base.join("config");
+        fs::create_dir_all(&temp_root).unwrap();
+        fs::create_dir_all(&config).unwrap();
+
+        let abandoned = temp_root.join("chromify-ephemeral-100");
+        let active = temp_root.join("chromify-ephemeral-200");
+        let unrelated = temp_root.join("not-ours");
+        let outside = base.join("chromify-ephemeral-300");
+        for dir in [&abandoned, &active, &unrelated, &outside] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("Preferences"), b"{}").unwrap();
+        }
+
+        let tracked = vec![
+            abandoned.clone(),
+            active.clone(),
+            unrelated.clone(),
+            outside.clone(),
+        ];
+        save_tracked_ephemeral(&track_file(&config), &tracked).unwrap();
+
+        let removed = cleanup_abandoned_in(&temp_root, &config, |dir| dir == active);
+        assert_eq!(removed, 1);
+        assert!(!abandoned.exists());
+        assert!(active.exists(), "a profile still used by Chrome is kept");
+        assert!(unrelated.exists(), "non-ephemeral folders are never deleted");
+        assert!(outside.exists(), "folders outside the temp root are never deleted");
+
+        let remaining = load_tracked_ephemeral(&track_file(&config));
+        assert_eq!(remaining, vec![active.clone()]);
+
+        // Once Chrome is gone too, the next start removes it.
+        assert_eq!(cleanup_abandoned_in(&temp_root, &config, |_| false), 1);
+        assert!(!active.exists());
+        assert!(!track_file(&config).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn process_args_detect_the_ephemeral_profile_flag() {
+        let dir = Path::new("/tmp/chromify-ephemeral-1700000000000");
+        let processes = "\
+/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/chromify-ephemeral-1700000000000 --no-first-run
+/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/chromify-ephemeral-999
+";
+        assert!(args_use_profile(processes, dir));
+        assert!(!args_use_profile(processes, Path::new("/tmp/chromify-ephemeral-1")));
+        assert!(!args_use_profile("/usr/bin/open -W -na Google Chrome", dir));
     }
 }
