@@ -123,8 +123,10 @@ mod live_tests {
         let root = std::path::PathBuf::from(
             std::env::var("CHROMIFY_CHROME_ROOT").expect("CHROMIFY_CHROME_ROOT is required"),
         );
-        let db = profile::active_profile(&root)
+        let db = profile::try_active_profile(&root)
+            .expect("valid live Chrome profile")
             .path(&root)
+            .expect("valid live Chrome profile")
             .join("Web Data");
         let db = db.to_string_lossy().into_owned();
         let output = Command::new("/usr/bin/sqlite3")

@@ -343,9 +343,161 @@ fn remove_web_data_sidecars(db: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct OriginalFile {
+    path: PathBuf,
+    present: bool,
+    regular: bool,
+    bytes: Option<Vec<u8>>,
+}
+
+impl OriginalFile {
+    fn read(path: PathBuf) -> Result<Self, String> {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to restore through symlink: {}",
+                        path.display()
+                    ));
+                }
+                if metadata.is_file() {
+                    let bytes = fs::read(&path)
+                        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+                    Ok(Self {
+                        path,
+                        present: true,
+                        regular: true,
+                        bytes: Some(bytes),
+                    })
+                } else {
+                    // Keep a non-regular destination untouched. The subsequent
+                    // atomic rename will fail if it cannot replace it, and the
+                    // transaction will not mistake it for a regular backup.
+                    Ok(Self {
+                        path,
+                        present: true,
+                        regular: false,
+                        bytes: None,
+                    })
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                path,
+                present: false,
+                regular: false,
+                bytes: None,
+            }),
+            Err(error) => Err(format!("Could not inspect {}: {error}", path.display())),
+        }
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        if !self.present {
+            match fs::symlink_metadata(&self.path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Could not remove newly created directory during rollback: {}",
+                        self.path.display()
+                    ))
+                }
+                Ok(_) => {
+                    fs::remove_file(&self.path).map_err(|error| {
+                        format!("Could not remove {}: {error}", self.path.display())
+                    })?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Could not inspect {} during rollback: {error}",
+                        self.path.display()
+                    ))
+                }
+            }
+            return Ok(());
+        }
+
+        if self.regular {
+            let bytes = self.bytes.as_ref().ok_or_else(|| {
+                format!("Missing original bytes for {}", self.path.display())
+            })?;
+            state::write_atomic(&self.path, bytes).map_err(|error| {
+                format!("Could not roll back {}: {error}", self.path.display())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn new(profile_dir: &Path) -> Result<Self, String> {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = profile_dir.join(format!(
+            ".chromify-restore-{}-{}-{counter}",
+            std::process::id(),
+            now_nanos()
+        ));
+        fs::create_dir(&path)
+            .map_err(|error| format!("Could not create restore staging folder: {error}"))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stage_file(
+    staging: &Path,
+    name: &str,
+    bytes: &[u8],
+    live: &Path,
+) -> Result<PathBuf, String> {
+    let staged = staging.join(name);
+    state::write_atomic(&staged, bytes)
+        .map_err(|error| format!("Could not stage {name}: {error}"))?;
+    if live.is_file() {
+        let permissions = fs::metadata(live)
+            .map_err(|error| format!("Could not inspect {}: {error}", live.display()))?
+            .permissions();
+        fs::set_permissions(&staged, permissions)
+            .map_err(|error| format!("Could not preserve permissions for {name}: {error}"))?;
+    }
+    Ok(staged)
+}
+
+fn replace_file(staged: &Path, live: &Path) -> Result<(), String> {
+    fs::rename(staged, live)
+        .map_err(|error| format!("Could not replace {}: {error}", live.display()))?;
+    if let Some(parent) = live.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn rollback_files(files: &[&OriginalFile]) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for file in files {
+        if let Err(error) = file.restore() {
+            errors.push(error);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// Restores Preferences and Web Data for `selected` from its per-profile
 /// backups. Before overwriting anything, a timestamped safety copy of the
-/// current files is written next to the backups.
+/// current files is written next to the backups. Both destination files are
+/// staged before either is replaced; a failed commit restores the originals.
 pub fn restore_at(
     root: &Path,
     config: &Path,
@@ -373,30 +525,52 @@ pub fn restore_at(
     } else {
         None
     };
-    if has_web {
+    let web_bytes = if has_web {
         validate_web_data(&web_backup)?;
-    }
+        Some(
+            fs::read(&web_backup)
+                .map_err(|error| format!("Could not read the Web Data backup: {error}"))?,
+        )
+    } else {
+        None
+    };
 
-    let profile_dir = selected.path(root);
-    let live_pref = profile_dir.join("Preferences");
-    let live_web = profile_dir.join("Web Data");
+    let profile_dir = selected.path(root)?;
+    let live_pref = profile::resolve_relative_path(&profile_dir, "Preferences")?;
+    let live_web = profile::resolve_relative_path(&profile_dir, "Web Data")?;
+    let original_pref = OriginalFile::read(live_pref.clone())?;
+    let original_web = OriginalFile::read(live_web.clone())?;
+    let original_wal = OriginalFile::read(sidecar(&live_web, "-wal"))?;
+    let original_shm = OriginalFile::read(sidecar(&live_web, "-shm"))?;
 
     // Preliminary backup of the current state so a restore can itself be undone.
-    let safety_dir = dir.join(format!("safety-{}", now_nanos()));
-    let mut safety_used = false;
+    let safety_counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let safety_dir = dir.join(format!("safety-{}-{safety_counter}", now_nanos()));
     fs::create_dir_all(&safety_dir)
         .map_err(|error| format!("Could not create a safety backup folder: {error}"))?;
-    if live_pref.is_file() {
-        let bytes = fs::read(&live_pref)
-            .map_err(|error| format!("Could not back up the current Preferences: {error}"))?;
-        state::write_atomic(&safety_dir.join("Preferences"), &bytes)
+    let mut safety_used = false;
+    if let Some(bytes) = original_pref.bytes.as_ref() {
+        state::write_atomic(&safety_dir.join("Preferences"), bytes)
             .map_err(|error| format!("Could not save the current Preferences safety copy: {error}"))?;
         safety_used = true;
     }
-    if live_web.is_file() {
-        sqlite_backup(&live_web, &safety_dir.join("Web Data"))
-            .map_err(|error| format!("Could not back up the current Web Data: {error}"))?;
+    if let Some(bytes) = original_web.bytes.as_ref() {
+        let safety_web = safety_dir.join("Web Data");
+        // A corrupt live database cannot be copied through SQLite. Preserve
+        // its exact bytes instead of allowing that to block a valid restore.
+        if sqlite_backup(&live_web, &safety_web).is_err() {
+            state::write_atomic(&safety_web, bytes).map_err(|error| {
+                format!("Could not save raw Web Data safety copy: {error}")
+            })?;
+        }
         safety_used = true;
+    }
+    for (suffix, original) in [("-wal", &original_wal), ("-shm", &original_shm)] {
+        if let Some(bytes) = original.bytes.as_ref() {
+            state::write_atomic(&safety_dir.join(format!("Web Data{suffix}")), bytes)
+                .map_err(|error| format!("Could not save Web Data sidecar safety copy: {error}"))?;
+            safety_used = true;
+        }
     }
     let safety = if safety_used {
         let meta = BackupMeta {
@@ -406,35 +580,62 @@ pub fn restore_at(
         };
         let raw = serde_json::to_string_pretty(&meta)
             .map_err(|error| format!("Could not encode safety backup metadata: {error}"))?;
-        let _ = state::write_atomic(&safety_dir.join(META_FILE), raw.as_bytes());
+        state::write_atomic(&safety_dir.join(META_FILE), raw.as_bytes())
+            .map_err(|error| format!("Could not save safety backup metadata: {error}"))?;
         Some(safety_dir.to_string_lossy().into_owned())
     } else {
-        let _ = fs::remove_dir(safety_dir);
+        let _ = fs::remove_dir(&safety_dir);
         None
     };
 
-    let preferences_restored = if let Some(bytes) = pref_bytes {
-        state::write_atomic(&live_pref, &bytes)
-            .map_err(|error| format!("Could not restore Chrome's Preferences: {error}"))?;
-        true
-    } else {
-        false
-    };
+    // Stage both new files in the profile directory before replacing either
+    // live file. StagingDir removes any unused temporary files on every exit.
+    let staging = StagingDir::new(&profile_dir)?;
+    let staged_pref = pref_bytes
+        .as_ref()
+        .map(|bytes| stage_file(&staging.0, "Preferences", bytes, &live_pref))
+        .transpose()?;
+    let staged_web = web_bytes
+        .as_ref()
+        .map(|bytes| stage_file(&staging.0, "Web Data", bytes, &live_web))
+        .transpose()?;
 
-    let web_data_restored = if has_web {
-        let bytes = fs::read(&web_backup)
-            .map_err(|error| format!("Could not read the Web Data backup: {error}"))?;
-        state::write_atomic(&live_web, &bytes)
-            .map_err(|error| format!("Could not restore Chrome's Web Data: {error}"))?;
-        remove_web_data_sidecars(&live_web)?;
-        true
-    } else {
-        false
-    };
+    let mut preferences_committed = false;
+    let mut web_committed = false;
+    let mut sidecars_touched = false;
+    let commit_result = (|| -> Result<(), String> {
+        if let Some(staged) = staged_pref.as_ref() {
+            replace_file(staged, &live_pref)?;
+            preferences_committed = true;
+        }
+        if let Some(staged) = staged_web.as_ref() {
+            replace_file(staged, &live_web)?;
+            web_committed = true;
+        }
+        if has_web {
+            sidecars_touched = true;
+            remove_web_data_sidecars(&live_web)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = commit_result {
+        if preferences_committed || web_committed || sidecars_touched {
+            if let Err(rollback_error) = rollback_files(&[
+                &original_web,
+                &original_pref,
+                &original_wal,
+                &original_shm,
+            ]) {
+                return Err(format!("{error}; rollback also failed: {rollback_error}"));
+            }
+        }
+        return Err(error);
+    }
 
     Ok(RestoreOutcome {
-        preferences_restored,
-        web_data_restored,
+        preferences_restored: pref_bytes.is_some(),
+        web_data_restored: web_bytes.is_some(),
         safety_backup: safety,
     })
 }
@@ -443,7 +644,7 @@ pub fn restore_at(
 pub fn backup_status(profile_dir: Option<String>) -> Result<BackupStatus, String> {
     let root = chrome_root()?;
     let config = state::config_dir()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     Ok(status_for(&config, &selected))
 }
 
@@ -454,7 +655,7 @@ pub fn restore_from_backup(profile_dir: Option<String>) -> Result<RestoreOutcome
     }
     let root = chrome_root()?;
     let config = state::config_dir()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     restore_at(&root, &config, &selected)
 }
 
@@ -675,6 +876,108 @@ mod tests {
 
         let missing = base.join("missing");
         assert!(snapshot_web_data(&missing).is_err());
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+mod stage1_regression_tests {
+    use super::*;
+
+    const SCHEMA: &str = "CREATE TABLE keywords (id INTEGER PRIMARY KEY, short_name VARCHAR NOT NULL, keyword VARCHAR NOT NULL, url VARCHAR NOT NULL, sync_guid VARCHAR);";
+
+    fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-stage1-backup-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("chrome");
+        let config = base.join("config");
+        fs::create_dir_all(root.join("Default")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            root.join("Default/Preferences"),
+            serde_json::json!({"marker": "original"}).to_string(),
+        )
+        .unwrap();
+        sqlite3_output(
+            &root.join("Default/Web Data"),
+            &format!("{SCHEMA} INSERT INTO keywords (keyword, short_name, url, sync_guid) VALUES ('!original', 'Original', 'https://example.com/?q={{searchTerms}}', 'original-guid');"),
+        )
+        .unwrap();
+        (base, root, config)
+    }
+
+    fn selected() -> ActiveProfile {
+        ActiveProfile {
+            dir: "Default".to_string(),
+            name: "Main".to_string(),
+        }
+    }
+
+    fn make_backups(root: &Path, config: &Path, selected: &ActiveProfile) {
+        ensure_preferences_backup(config, selected, &root.join("Default/Preferences")).unwrap();
+        ensure_web_data_backup(config, selected, &root.join("Default/Web Data")).unwrap();
+    }
+
+    #[test]
+    fn corrupt_live_web_data_is_preserved_as_raw_safety_bytes() {
+        let (base, root, config) = fixture("corrupt-live");
+        let selected = selected();
+        make_backups(&root, &config, &selected);
+        let live_web = root.join("Default/Web Data");
+        let corrupt = b"not a sqlite database\x00\xffraw bytes";
+        fs::write(&live_web, corrupt).unwrap();
+        fs::write(
+            root.join("Default/Preferences"),
+            serde_json::json!({"marker": "changed"}).to_string(),
+        )
+        .unwrap();
+
+        let outcome = restore_at(&root, &config, &selected).unwrap();
+        assert!(outcome.web_data_restored);
+        validate_web_data(&live_web).unwrap();
+        let safety = PathBuf::from(outcome.safety_backup.unwrap());
+        assert_eq!(fs::read(safety.join("Web Data")).unwrap(), corrupt);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn web_data_commit_failure_rolls_back_preferences() {
+        let (base, root, config) = fixture("rollback");
+        let selected = selected();
+        make_backups(&root, &config, &selected);
+        let live_pref = root.join("Default/Preferences");
+        fs::write(&live_pref, serde_json::json!({"marker": "changed"}).to_string()).unwrap();
+        // Rollback must restore the state from immediately before restore_at,
+        // not overwrite it with the older backup being restored.
+        let prior_pref = fs::read(&live_pref).unwrap();
+
+        // A directory at the Web Data destination makes the staged rename
+        // fail after Preferences has been committed, without needing a
+        // platform-specific fault-injection hook.
+        let live_web = root.join("Default/Web Data");
+        fs::rename(&live_web, base.join("original-web-data")).unwrap();
+        fs::create_dir(&live_web).unwrap();
+        fs::write(live_web.join("blocker"), b"keep").unwrap();
+        let error = restore_at(&root, &config, &selected).unwrap_err();
+        assert!(error.contains("Could not replace"), "unexpected error: {error}");
+        assert_eq!(fs::read(&live_pref).unwrap(), prior_pref);
+        assert_eq!(fs::read(live_web.join("blocker")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn invalid_web_backup_is_rejected_before_preferences_are_written() {
+        let (base, root, config) = fixture("invalid-web-backup");
+        let selected = selected();
+        make_backups(&root, &config, &selected);
+        let live_pref = root.join("Default/Preferences");
+        let original_pref = fs::read(&live_pref).unwrap();
+        fs::write(dir_for(&config, &selected).unwrap().join(WEB_DATA_BACKUP), b"broken").unwrap();
+        assert!(restore_at(&root, &config, &selected).is_err());
+        assert_eq!(fs::read(&live_pref).unwrap(), original_pref);
         let _ = fs::remove_dir_all(base);
     }
 }

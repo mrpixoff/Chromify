@@ -66,6 +66,7 @@ const BUILTINS: &[Builtin] = &[
 const ORIGIN_URL: &str = "chromify://bang";
 static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_FILE: &str = "bangs-managed.json";
+const MANAGED_DIR: &str = "bangs-managed";
 const CUSTOM_FILE: &str = "bangs-custom.json";
 const OVERRIDES_FILE: &str = "bangs-overrides.json";
 const EXPORT_FORMAT: &str = "chromify.bangs";
@@ -164,6 +165,17 @@ struct Managed {
 struct KeywordRow {
     id: i64,
     keyword: String,
+    originating_url: Option<String>,
+}
+
+impl KeywordRow {
+    fn is_chromify_owned(&self) -> bool {
+        self.originating_url.as_deref() == Some(ORIGIN_URL)
+    }
+}
+
+fn row_matches_managed(row: &KeywordRow, entry: &ManagedRow) -> bool {
+    row.id == entry.id && row.keyword == entry.keyword && row.is_chromify_owned()
 }
 
 /// Chrome stores timestamps as Windows FILETIME (100 ns ticks since 1601).
@@ -234,13 +246,18 @@ fn chrome_running() -> bool {
     })
 }
 
-fn web_data_path_for(root: &Path, selected: &profile::ActiveProfile) -> PathBuf {
-    selected.path(root).join("Web Data")
+fn web_data_path_for(
+    root: &Path,
+    selected: &profile::ActiveProfile,
+) -> Result<PathBuf, String> {
+    let profile_dir = selected.path(root)?;
+    profile::resolve_relative_path(&profile_dir, "Web Data")
 }
 
 #[cfg(test)]
 fn web_data_path(root: &Path) -> PathBuf {
-    web_data_path_for(root, &profile::active_profile(root))
+    let selected = profile::try_active_profile(root).expect("valid test Chrome profile");
+    web_data_path_for(root, &selected).expect("valid test Chrome profile")
 }
 
 /// Quotes a value for SQLite's single-quoted string syntax.
@@ -275,7 +292,7 @@ fn run_sql(db: &Path, sql: &str) -> Result<String, String> {
 }
 
 fn read_keywords(db: &Path) -> Result<Vec<KeywordRow>, String> {
-    let sql = "SELECT id, keyword FROM keywords;";
+    let sql = "SELECT id, keyword, originating_url FROM keywords;";
     let raw = run_sql(db, sql)?;
     let raw = raw.trim();
     if raw.is_empty() {
@@ -301,32 +318,73 @@ fn missing_at_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<Vec<SnapshotBang>, String> {
-    let snapshot = state::load(config);
-    if snapshot.bangs.is_empty() {
+    let bangs = state::load_bangs(config, &selected.dir)?;
+    if bangs.is_empty() {
         return Ok(Vec::new());
     }
-    let existing = read_keywords_copy(&web_data_path_for(root, selected))?;
-    Ok(snapshot
-        .bangs
+    let existing = read_keywords_copy(&web_data_path_for(root, selected)?)?;
+    Ok(bangs
         .into_iter()
         .filter(|bang| !existing.iter().any(|row| row.keyword == bang.keyword))
         .collect())
 }
 
 fn missing_at(root: &Path, config: &Path) -> Result<Vec<SnapshotBang>, String> {
-    missing_at_for(root, config, &profile::active_profile(root))
+    let selected = profile::try_active_profile(root)?;
+    missing_at_for(root, config, &selected)
 }
 
-fn load_managed(config: &Path) -> Managed {
-    let path = config.join(MANAGED_FILE);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+fn managed_path(config: &Path, selected: &profile::ActiveProfile) -> Result<PathBuf, String> {
+    if !profile::profile_dir_name(&selected.dir) {
+        return Err(format!(
+            "Invalid Chrome profile folder name for bangs manifest: {:?}",
+            selected.dir
+        ));
+    }
+    Ok(config
+        .join(MANAGED_DIR)
+        .join(format!("{}.json", selected.dir)))
 }
 
-fn save_managed(config: &Path, managed: &Managed) -> Result<(), String> {
-    let path = config.join(MANAGED_FILE);
+fn parse_managed(raw: &str, profile_dir: &str) -> Result<Managed, String> {
+    serde_json::from_str(raw)
+        .map_err(|error| format!("Could not read bangs manifest for {profile_dir}: {error}"))
+}
+
+fn load_managed(
+    config: &Path,
+    selected: &profile::ActiveProfile,
+) -> Result<Managed, String> {
+    let path = managed_path(config, selected)?;
+    match fs::read_to_string(&path) {
+        Ok(raw) => parse_managed(&raw, &selected.dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if selected.dir == "Default" {
+                // The old global manifest belonged to the default profile in
+                // the original format. Never use it as a fallback for another
+                // profile, where SQLite row IDs are unrelated.
+                let legacy = config.join(MANAGED_FILE);
+                if legacy.is_file() {
+                    let raw = fs::read_to_string(&legacy)
+                        .map_err(|error| format!("Could not read legacy bangs manifest: {error}"))?;
+                    return parse_managed(&raw, "Default");
+                }
+            }
+            Ok(Managed::default())
+        }
+        Err(error) => Err(format!(
+            "Could not read bangs manifest for {}: {error}",
+            selected.dir
+        )),
+    }
+}
+
+fn save_managed(
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    managed: &Managed,
+) -> Result<(), String> {
+    let path = managed_path(config, selected)?;
     let raw = serde_json::to_string_pretty(managed)
         .map_err(|error| format!("Could not encode the managed list: {error}"))?;
     state::write_atomic(&path, raw.as_bytes())
@@ -427,7 +485,7 @@ fn ensure_backup_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<(), String> {
-    let source = web_data_path_for(root, selected);
+    let source = web_data_path_for(root, selected)?;
     backup::ensure_web_data_backup(config, selected, &source)?;
     Ok(())
 }
@@ -437,10 +495,10 @@ fn status_at_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<BangsStatus, String> {
-    let db = web_data_path_for(root, selected);
+    let db = web_data_path_for(root, selected)?;
     let existing = read_keywords_copy(&db)?;
     let existing_keywords: Vec<&str> = existing.iter().map(|row| row.keyword.as_str()).collect();
-    let managed = load_managed(config);
+    let managed = load_managed(config, selected)?;
     let missing = missing_at_for(root, config, selected)?;
 
     let bangs: Vec<BangState> = all_bangs(config)
@@ -470,7 +528,8 @@ fn status_at_for(
 
 #[cfg(test)]
 fn status_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
-    status_at_for(root, config, &profile::active_profile(root))
+    let selected = profile::try_active_profile(root)?;
+    status_at_for(root, config, &selected)
 }
 
 fn resolve(config: &Path, id: &str) -> Option<BangDef> {
@@ -483,14 +542,14 @@ fn apply_at_for(
     selected: &profile::ActiveProfile,
     ids: &[String],
 ) -> Result<BangsStatus, String> {
-    let db = web_data_path_for(root, selected);
+    let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
 
     ensure_backup_for(root, config, selected)?;
     let existing = read_keywords(&db)?;
-    let mut managed = load_managed(config);
+    let mut managed = load_managed(config, selected)?;
     let stamp = now_filetime();
 
     let desired: Vec<BangDef> = ids
@@ -512,14 +571,20 @@ fn apply_at_for(
         if let Some(row) = existing.iter().find(|row| row.keyword == bang.keyword) {
             // Only refresh rows Chromify already owns. A keyword the user made
             // by hand is left exactly as it is.
-            if managed.rows.iter().any(|entry| entry.id == row.id) {
+            if managed
+                .rows
+                .iter()
+                .any(|entry| row_matches_managed(row, entry))
+            {
                 statements.push_str(&format!(
-                    "UPDATE keywords SET short_name={}, url={}, originating_url={}, safe_for_autoreplace=0, is_active=1, last_modified={} WHERE id={};\n",
+                    "UPDATE keywords SET short_name={}, url={}, originating_url={}, safe_for_autoreplace=0, is_active=1, last_modified={} WHERE id={} AND keyword={} AND originating_url={};\n",
                     sql_text(&bang.name),
                     sql_text(&bang.url),
                     sql_text(ORIGIN_URL),
                     stamp,
-                    row.id
+                    row.id,
+                    sql_text(&row.keyword),
+                    sql_text(ORIGIN_URL)
                 ));
             }
             continue;
@@ -542,8 +607,9 @@ fn apply_at_for(
         let keep = desired.iter().any(|bang| bang.keyword == entry.keyword);
         if !keep {
             statements.push_str(&format!(
-                "DELETE FROM keywords WHERE id={} AND originating_url={};\n",
+                "DELETE FROM keywords WHERE id={} AND keyword={} AND originating_url={};\n",
                 entry.id,
+                sql_text(&entry.keyword),
                 sql_text(ORIGIN_URL)
             ));
         }
@@ -553,11 +619,19 @@ fn apply_at_for(
     statements.push_str("COMMIT;\n");
     run_sql(&db, &statements)?;
 
-    // Re-read ids so the manifest tracks exactly the rows we inserted.
+    // Re-read rows so the manifest tracks only rows owned by Chromify in this
+    // exact database. A matching SQLite id alone is never sufficient.
     let after = read_keywords(&db)?;
     for keyword in &newly_inserted {
-        if let Some(row) = after.iter().find(|row| &row.keyword == keyword) {
-            if !managed.rows.iter().any(|entry| entry.id == row.id) {
+        if let Some(row) = after
+            .iter()
+            .find(|row| &row.keyword == keyword && row.is_chromify_owned())
+        {
+            if !managed
+                .rows
+                .iter()
+                .any(|entry| row_matches_managed(row, entry))
+            {
                 managed.rows.push(ManagedRow {
                     id: row.id,
                     keyword: keyword.clone(),
@@ -565,9 +639,11 @@ fn apply_at_for(
             }
         }
     }
-    // Forget rows that vanished.
-    managed.rows.retain(|entry| after.iter().any(|row| row.id == entry.id));
-    save_managed(config, &managed)?;
+    // Forget rows that vanished or whose keyword/origin no longer matches.
+    managed
+        .rows
+        .retain(|entry| after.iter().any(|row| row_matches_managed(row, entry)));
+    save_managed(config, selected, &managed)?;
 
     let snapshot = desired
         .iter()
@@ -579,14 +655,15 @@ fn apply_at_for(
             builtin: bang.builtin,
         })
         .collect();
-    let _ = state::update_bangs(config, snapshot);
+    state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
 
     status_at_for(root, config, selected)
 }
 
 #[cfg(test)]
 fn apply_at(root: &Path, config: &Path, ids: &[String]) -> Result<BangsStatus, String> {
-    apply_at_for(root, config, &profile::active_profile(root), ids)
+    let selected = profile::try_active_profile(root)?;
+    apply_at_for(root, config, &selected, ids)
 }
 
 fn reset_at_for(
@@ -594,34 +671,31 @@ fn reset_at_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<BangsStatus, String> {
-    let db = web_data_path_for(root, selected);
+    let db = web_data_path_for(root, selected)?;
     if db.is_file() {
-        let managed = load_managed(config);
+        let managed = load_managed(config, selected)?;
         let mut statements = String::from("BEGIN;\n");
         for entry in &managed.rows {
             statements.push_str(&format!(
-                "DELETE FROM keywords WHERE id={} AND originating_url={};\n",
+                "DELETE FROM keywords WHERE id={} AND keyword={} AND originating_url={};\n",
                 entry.id,
+                sql_text(&entry.keyword),
                 sql_text(ORIGIN_URL)
             ));
         }
-        // Catch any Chromify row even if the manifest was lost.
-        statements.push_str(&format!(
-            "DELETE FROM keywords WHERE originating_url={};\n",
-            sql_text(ORIGIN_URL)
-        ));
         statements.push_str("COMMIT;\n");
         run_sql(&db, &statements)?;
     }
-    save_managed(config, &Managed::default())?;
-    let _ = state::update_bangs(config, Vec::new());
+    save_managed(config, selected, &Managed::default())?;
+    state::update_bangs_for_profile(config, &selected.dir, Vec::new())?;
     let _ = state::clear_sync_state(config);
     status_at_for(root, config, selected)
 }
 
 #[cfg(test)]
 fn reset_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
-    reset_at_for(root, config, &profile::active_profile(root))
+    let selected = profile::try_active_profile(root)?;
+    reset_at_for(root, config, &selected)
 }
 
 fn normalize_keyword(short: &str) -> Result<String, String> {
@@ -661,7 +735,7 @@ fn validate_url(raw: &str) -> Result<String, String> {
 #[tauri::command]
 pub fn bangs_status(profile_dir: Option<String>) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     status_at_for(&root, &config_dir()?, &selected)
 }
 
@@ -691,7 +765,7 @@ pub fn bangs_add_custom(
     save_custom(&config, &custom)?;
 
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     status_at_for(&root, &config, &selected)
 }
 
@@ -701,14 +775,14 @@ pub fn bangs_apply(ids: Vec<String>, profile_dir: Option<String>) -> Result<Bang
         return Err("Chrome is running. Quit it or use Restart, then try again.".to_string());
     }
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     apply_at_for(&root, &config_dir()?, &selected, &ids)
 }
 
 #[tauri::command]
 pub fn bangs_reset(profile_dir: Option<String>) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     reset_at_for(&root, &config_dir()?, &selected)
 }
 
@@ -722,11 +796,11 @@ fn sync_edited_row(
     if !isolated() && chrome_running() {
         return Ok(());
     }
-    let db = web_data_path_for(root, selected);
+    let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
         return Ok(());
     }
-    let mut managed = load_managed(config);
+    let mut managed = load_managed(config, selected)?;
     let Some(entry) = managed
         .rows
         .iter_mut()
@@ -738,17 +812,18 @@ fn sync_edited_row(
     run_sql(
         &db,
         &format!(
-            "BEGIN;\nUPDATE keywords SET keyword={}, short_name={}, url={}, last_modified={} WHERE id={} AND originating_url={};\nCOMMIT;\n",
+            "BEGIN;\nUPDATE keywords SET keyword={}, short_name={}, url={}, last_modified={} WHERE id={} AND keyword={} AND originating_url={};\nCOMMIT;\n",
             sql_text(&new.keyword),
             sql_text(&new.name),
             sql_text(&new.url),
             stamp,
             entry.id,
+            sql_text(&entry.keyword),
             sql_text(ORIGIN_URL)
         ),
     )?;
     entry.keyword = new.keyword.clone();
-    save_managed(config, &managed)
+    save_managed(config, selected, &managed)
 }
 
 fn remove_managed_row(
@@ -760,11 +835,11 @@ fn remove_managed_row(
     if !isolated() && chrome_running() {
         return Ok(());
     }
-    let db = web_data_path_for(root, selected);
+    let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
         return Ok(());
     }
-    let mut managed = load_managed(config);
+    let mut managed = load_managed(config, selected)?;
     let Some(index) = managed.rows.iter().position(|entry| entry.keyword == keyword) else {
         return Ok(());
     };
@@ -772,13 +847,14 @@ fn remove_managed_row(
     run_sql(
         &db,
         &format!(
-            "BEGIN;\nDELETE FROM keywords WHERE id={} AND originating_url={};\nCOMMIT;\n",
+            "BEGIN;\nDELETE FROM keywords WHERE id={} AND keyword={} AND originating_url={};\nCOMMIT;\n",
             entry.id,
+            sql_text(&entry.keyword),
             sql_text(ORIGIN_URL)
         ),
     )?;
     managed.rows.remove(index);
-    save_managed(config, &managed)
+    save_managed(config, selected, &managed)
 }
 
 fn edit_at(
@@ -836,12 +912,12 @@ fn edit_at(
         save_custom(config, &custom)?;
     }
 
-    let mut snapshot = state::load(config);
-    if let Some(entry) = snapshot.bangs.iter_mut().find(|entry| entry.id == id) {
+    let mut snapshot = state::load_bangs(config, &selected.dir)?;
+    if let Some(entry) = snapshot.iter_mut().find(|entry| entry.id == id) {
         entry.keyword = keyword.clone();
         entry.name = name.clone();
         entry.url = url.clone();
-        state::update_bangs(config, snapshot.bangs)?;
+        state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
     }
 
     sync_edited_row(
@@ -875,11 +951,11 @@ fn delete_custom_at(
     let removed = custom.remove(index);
     save_custom(config, &custom)?;
 
-    let mut snapshot = state::load(config);
-    let before = snapshot.bangs.len();
-    snapshot.bangs.retain(|entry| entry.id != id);
-    if snapshot.bangs.len() != before {
-        state::update_bangs(config, snapshot.bangs)?;
+    let mut snapshot = state::load_bangs(config, &selected.dir)?;
+    let before = snapshot.len();
+    snapshot.retain(|entry| entry.id != id);
+    if snapshot.len() != before {
+        state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
     }
 
     remove_managed_row(root, config, selected, &removed.keyword)?;
@@ -993,9 +1069,9 @@ fn import_at(
     save_overrides(config, &overrides)?;
     save_custom(config, &custom)?;
 
-    let mut snapshot = state::load(config);
+    let mut snapshot = state::load_bangs(config, &selected.dir)?;
     let mut changed = false;
-    for entry in snapshot.bangs.iter_mut() {
+    for entry in snapshot.iter_mut() {
         if let Some(imported) = composed.iter().find(|bang| bang.id == entry.id) {
             if entry.keyword != imported.keyword
                 || entry.name != imported.name
@@ -1009,7 +1085,7 @@ fn import_at(
         }
     }
     if changed {
-        state::update_bangs(config, snapshot.bangs)?;
+        state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
     }
 
     status_at_for(root, config, selected)
@@ -1024,7 +1100,7 @@ pub fn bangs_edit(
     profile_dir: Option<String>,
 ) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     edit_at(
         &root,
         &config_dir()?,
@@ -1042,21 +1118,21 @@ pub fn bangs_delete_custom(
     profile_dir: Option<String>,
 ) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     delete_custom_at(&root, &config_dir()?, &selected, &id)
 }
 
 #[tauri::command]
 pub fn bangs_export(profile_dir: Option<String>) -> Result<String, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     export_at(&root, &config_dir()?, &selected)
 }
 
 #[tauri::command]
 pub fn bangs_import(json: String, profile_dir: Option<String>) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     import_at(&root, &config_dir()?, &selected, &json)
 }
 
@@ -1071,13 +1147,13 @@ fn restore_rows_at_for(
     if missing.is_empty() {
         return Ok(0);
     }
-    let db = web_data_path_for(root, selected);
+    let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
     ensure_backup_for(root, config, selected)?;
     let existing = read_keywords(&db)?;
-    let mut managed = load_managed(config);
+    let mut managed = load_managed(config, selected)?;
     let stamp = now_filetime();
 
     let mut statements = String::from("BEGIN;\n");
@@ -1102,9 +1178,14 @@ fn restore_rows_at_for(
     run_sql(&db, &statements)?;
 
     let after = read_keywords(&db)?;
-    managed.rows.retain(|entry| after.iter().any(|row| row.id == entry.id));
+    managed
+        .rows
+        .retain(|entry| after.iter().any(|row| row_matches_managed(row, entry)));
     for keyword in &inserted {
-        if let Some(row) = after.iter().find(|row| &row.keyword == keyword) {
+        if let Some(row) = after
+            .iter()
+            .find(|row| &row.keyword == keyword && row.is_chromify_owned())
+        {
             managed.rows.retain(|entry| entry.keyword != *keyword);
             managed.rows.push(ManagedRow {
                 id: row.id,
@@ -1112,7 +1193,7 @@ fn restore_rows_at_for(
             });
         }
     }
-    save_managed(config, &managed)?;
+    save_managed(config, selected, &managed)?;
     Ok(inserted.len())
 }
 
@@ -1165,10 +1246,11 @@ where
     FQ: Fn(),
     FO: Fn() -> Result<(), String>,
 {
+    let selected = profile::try_active_profile(root)?;
     restore_missing_with_timeout_for(
         root,
         config,
-        &profile::active_profile(root),
+        &selected,
         timeout,
         is_running,
         quit,
@@ -1196,7 +1278,7 @@ fn restore_missing_for(
 pub fn bangs_restore_missing(profile_dir: Option<String>) -> Result<BangsStatus, String> {
     let root = chrome_root()?;
     let config = config_dir()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     restore_missing_for(&root, &config, &selected)?;
     status_at_for(&root, &config, &selected)
 }
@@ -1382,7 +1464,7 @@ mod tests {
     #[test]
     fn builtin_bang_can_be_rekeyed_and_renamed_without_losing_defaults() {
         let (root, config) = temp_dirs("edit-builtin");
-        let selected = profile::active_profile(&root);
+        let selected = profile::try_active_profile(&root).unwrap();
 
         let status = edit_at(
             &root,
@@ -1422,7 +1504,7 @@ mod tests {
     #[test]
     fn editing_rejects_a_duplicate_keyword_and_invalid_fields() {
         let (root, config) = temp_dirs("edit-conflict");
-        let selected = profile::active_profile(&root);
+        let selected = profile::try_active_profile(&root).unwrap();
 
         let duplicate = edit_at(
             &root,
@@ -1472,7 +1554,7 @@ mod tests {
     #[test]
     fn custom_bang_can_be_edited_and_deleted_with_snapshot_updates() {
         let (root, config) = temp_dirs("custom-edit");
-        let selected = profile::active_profile(&root);
+        let selected = profile::try_active_profile(&root).unwrap();
         save_custom(
             &config,
             &[CustomBang {
@@ -1520,7 +1602,7 @@ mod tests {
     #[test]
     fn export_contains_selected_and_custom_bangs_and_round_trips() {
         let (root, config) = temp_dirs("export");
-        let selected = profile::active_profile(&root);
+        let selected = profile::try_active_profile(&root).unwrap();
         save_custom(
             &config,
             &[CustomBang {
@@ -1576,7 +1658,7 @@ mod tests {
     #[test]
     fn import_validates_format_version_urls_and_duplicates() {
         let (root, config) = temp_dirs("import-validation");
-        let selected = profile::active_profile(&root);
+        let selected = profile::try_active_profile(&root).unwrap();
         let wrap = |bangs: serde_json::Value| {
             serde_json::json!({
                 "format": EXPORT_FORMAT,
@@ -1663,7 +1745,8 @@ mod tests {
                 dir: "Profile 1".to_string(),
                 name: "Работа".to_string(),
             },
-        );
+        )
+        .unwrap();
         run_sql(&profile_db, SCHEMA).unwrap();
         fs::write(
             root.join("Local State"),
@@ -1680,7 +1763,7 @@ mod tests {
         )
         .unwrap();
 
-        let selected = profile::select(&root, Some("Profile 1"));
+        let selected = profile::select_checked(&root, Some("Profile 1")).unwrap();
         assert_eq!(selected.dir, "Profile 1");
         let status = apply_at_for(&root, &config, &selected, &["yt".to_string()]).unwrap();
         assert_eq!(status.profile_name, "Работа");
@@ -1839,5 +1922,117 @@ mod tests {
         eprintln!("after reset: {:?} (managed {})", cleared, reset.managed_count);
         assert!(!cleared.contains(&"!yt".to_string()));
         assert!(cleared.iter().any(|keyword| keyword == "google.com"));
+    }
+}
+
+#[cfg(test)]
+mod stage1_regression_tests {
+    use super::*;
+
+    const SCHEMA: &str = "CREATE TABLE keywords (id INTEGER PRIMARY KEY, short_name VARCHAR NOT NULL, keyword VARCHAR NOT NULL, favicon_url VARCHAR NOT NULL, url VARCHAR NOT NULL, originating_url VARCHAR, safe_for_autoreplace INTEGER, created_by_policy INTEGER, is_active INTEGER, last_modified INTEGER, date_created INTEGER, sync_guid VARCHAR);";
+
+    fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-stage1-bangs-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("chrome");
+        let config = base.join("config");
+        for dir in ["Default", "Profile 1"] {
+            let profile = root.join(dir);
+            fs::create_dir_all(&profile).unwrap();
+            run_sql(&profile.join("Web Data"), SCHEMA).unwrap();
+        }
+        fs::create_dir_all(&config).unwrap();
+        run_sql(
+            &root.join("Profile 1/Web Data"),
+            "INSERT INTO keywords (short_name, keyword, favicon_url, url, originating_url, safe_for_autoreplace, created_by_policy, is_active, last_modified, date_created, sync_guid) VALUES ('User row', '!yt', '', 'https://user.example/?q={searchTerms}', 'chromify://bang', 0, 0, 1, 0, 0, 'user-guid');",
+        )
+        .unwrap();
+        (base, root, config)
+    }
+
+    fn selected(dir: &str) -> profile::ActiveProfile {
+        profile::ActiveProfile {
+            dir: dir.to_string(),
+            name: dir.to_string(),
+        }
+    }
+
+    #[test]
+    fn legacy_global_manifest_cannot_overwrite_or_delete_another_profiles_row() {
+        let (base, root, config) = fixture("legacy-manifest");
+        fs::write(
+            config.join(MANAGED_FILE),
+            serde_json::json!({"rows": [{"id": 1, "keyword": "!yt"}]}).to_string(),
+        )
+        .unwrap();
+        let work = selected("Profile 1");
+        let db = root.join("Profile 1/Web Data");
+
+        apply_at_for(&root, &config, &work, &["yt".to_string()]).unwrap();
+        let raw = run_sql(
+            &db,
+            "SELECT short_name, url, originating_url FROM keywords WHERE id=1;",
+        )
+        .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["short_name"], "User row");
+        assert_eq!(rows[0]["url"], "https://user.example/?q={searchTerms}");
+
+        apply_at_for(&root, &config, &work, &[]).unwrap();
+        let rows = read_keywords(&db).unwrap();
+        assert_eq!(rows.len(), 1, "another profile's manifest deleted this row");
+        assert_eq!(rows[0].keyword, "!yt");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn snapshots_missing_and_reset_are_isolated_by_profile() {
+        let (base, root, config) = fixture("profile-snapshots");
+        let main = selected("Default");
+        let work = selected("Profile 1");
+        apply_at_for(
+            &root,
+            &config,
+            &main,
+            &["yt".to_string(), "gh".to_string()],
+        )
+        .unwrap();
+        assert_eq!(state::load_bangs(&config, "Default").unwrap().len(), 2);
+        assert!(state::load_bangs(&config, "Profile 1").unwrap().is_empty());
+        assert!(missing_at_for(&root, &config, &work).unwrap().is_empty());
+
+        apply_at_for(&root, &config, &work, &["gh".to_string()]).unwrap();
+        assert_eq!(state::load_bangs(&config, "Default").unwrap().len(), 2);
+        assert_eq!(state::load_bangs(&config, "Profile 1").unwrap().len(), 1);
+        reset_at_for(&root, &config, &main).unwrap();
+        assert_eq!(state::load_bangs(&config, "Profile 1").unwrap().len(), 1);
+        assert!(read_keywords(&root.join("Profile 1/Web Data"))
+            .unwrap()
+            .iter()
+            .any(|row| row.keyword == "!gh"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_profile_cannot_apply_through_an_outside_database() {
+        use std::os::unix::fs::symlink;
+
+        let (base, root, config) = fixture("symlink");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_db = outside.join("Web Data");
+        run_sql(&outside_db, SCHEMA).unwrap();
+        let before = fs::read(&outside_db).unwrap();
+        fs::remove_dir_all(root.join("Default")).unwrap();
+        symlink(&outside, root.join("Default")).unwrap();
+        let result = apply_at_for(&root, &config, &selected("Default"), &["yt".to_string()]);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&outside_db).unwrap(), before);
+        let _ = fs::remove_dir_all(base);
     }
 }

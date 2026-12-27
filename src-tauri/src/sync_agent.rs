@@ -159,12 +159,8 @@ fn notification_fingerprint(previous: Option<&str>, missing: &[SnapshotBang]) ->
 /// notification, then exit.
 pub fn check_sync() -> Result<usize, String> {
     let config = state::config_dir()?;
-    let snapshot = state::load(&config);
-    if snapshot.bangs.is_empty() {
-        let _ = state::clear_sync_state(&config);
-        return Ok(0);
-    }
-
+    // `missing_bangs` resolves the active profile and reads only that
+    // profile's snapshot. The old global snapshot must not drive this check.
     let missing = bangs::missing_bangs()?;
     if missing.is_empty() {
         let _ = state::clear_sync_state(&config);
