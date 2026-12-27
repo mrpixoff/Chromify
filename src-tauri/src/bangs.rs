@@ -3,10 +3,9 @@ use crate::profile;
 use crate::state::{self, SnapshotBang};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Built-in omnibox keywords. Each one is a real Chrome custom search engine:
@@ -64,7 +63,6 @@ const BUILTINS: &[Builtin] = &[
 /// Chrome 158 expects a normal UUID in `sync_guid`. Chromify uses a valid URL
 /// in `originating_url` as the ownership marker instead of a made-up GUID.
 const ORIGIN_URL: &str = "chromify://bang";
-static GUID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_FILE: &str = "bangs-managed.json";
 const MANAGED_DIR: &str = "bangs-managed";
 const CUSTOM_FILE: &str = "bangs-custom.json";
@@ -187,31 +185,40 @@ fn now_filetime() -> i64 {
         .unwrap_or(0)
 }
 
-fn splitmix64(value: u64) -> u64 {
-    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+/// Formats 16 random bytes as an RFC 4122 UUID, setting the v4 version and
+/// variant bits. No clock or process counter participates in the value.
+fn uuid_v4_from_bytes(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
-/// A UUID v4-shaped value, unique per inserted keyword.
-fn new_sync_guid() -> String {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = GUID_COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
-    let mixed = (stamp ^ (counter << 64)) as u64;
-    let a = splitmix64(mixed);
-    let b = splitmix64(a);
-    format!(
-        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
-        (a >> 32) as u32,
-        (a >> 16) & 0xffff,
-        a & 0x0fff,
-        0x8000 | ((b >> 48) & 0x3fff),
-        b & 0xffff_ffff_ffff,
-    )
+/// Generates a UUID v4 from the operating system random source. A random
+/// source failure is returned to the caller; it must never fall back to a
+/// timestamp/counter value that could collide when the clock is frozen.
+fn random_uuid() -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    let mut random = fs::File::open("/dev/urandom")
+        .map_err(|error| format!("Could not open the system random source: {error}"))?;
+    random
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("Could not read system randomness: {error}"))?;
+    Ok(uuid_v4_from_bytes(bytes))
+}
+
+fn new_sync_guid() -> Result<String, String> {
+    random_uuid()
 }
 
 fn chrome_root() -> Result<PathBuf, String> {
@@ -228,22 +235,6 @@ fn chrome_root() -> Result<PathBuf, String> {
 
 fn config_dir() -> Result<PathBuf, String> {
     state::config_dir()
-}
-
-fn isolated() -> bool {
-    std::env::var_os("CHROMIFY_CHROME_ROOT").is_some()
-}
-
-fn chrome_running() -> bool {
-    let Ok(output) = Command::new("ps").args(["-axo", "comm="]).output() else {
-        return false;
-    };
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        let command = line.trim().trim_end_matches('\0');
-        command == "Google Chrome"
-            || command == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-            || command.ends_with("/Google Chrome.app/Contents/MacOS/Google Chrome")
-    })
 }
 
 fn web_data_path_for(
@@ -267,7 +258,7 @@ fn sql_text(value: &str) -> String {
 
 fn run_sql(db: &Path, sql: &str) -> Result<String, String> {
     let mut child = Command::new("/usr/bin/sqlite3")
-        .args(["-batch", "-json"])
+        .args(["-batch", "-json", "-bail"])
         .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -391,12 +382,18 @@ fn save_managed(
         .map_err(|error| format!("Could not save the managed list: {error}"))
 }
 
-fn load_custom(config: &Path) -> Vec<CustomBang> {
+fn load_custom(config: &Path) -> Result<Vec<CustomBang>, String> {
     let path = config.join(CUSTOM_FILE);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
+            format!("Could not read custom search engines {}: {error}", path.display())
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "Could not read custom search engines {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 fn save_custom(config: &Path, custom: &[CustomBang]) -> Result<(), String> {
@@ -407,12 +404,18 @@ fn save_custom(config: &Path, custom: &[CustomBang]) -> Result<(), String> {
         .map_err(|error| format!("Could not save custom search engines: {error}"))
 }
 
-fn load_overrides(config: &Path) -> Vec<BangOverride> {
+fn load_overrides(config: &Path) -> Result<Vec<BangOverride>, String> {
     let path = config.join(OVERRIDES_FILE);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
+            format!("Could not read bang overrides {}: {error}", path.display())
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "Could not read bang overrides {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 fn save_overrides(config: &Path, overrides: &[BangOverride]) -> Result<(), String> {
@@ -454,8 +457,11 @@ fn compose(overrides: &[BangOverride], custom: &[CustomBang]) -> Vec<BangDef> {
     bangs
 }
 
-fn all_bangs(config: &Path) -> Vec<BangDef> {
-    compose(&load_overrides(config), &load_custom(config))
+fn all_bangs(config: &Path) -> Result<Vec<BangDef>, String> {
+    Ok(compose(
+        &load_overrides(config)?,
+        &load_custom(config)?,
+    ))
 }
 
 fn duplicate_keyword(bangs: &[BangDef]) -> Option<String> {
@@ -467,13 +473,8 @@ fn duplicate_keyword(bangs: &[BangDef]) -> Option<String> {
         .map(|pair| pair[0].to_string())
 }
 
-fn new_custom_id() -> String {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let counter = GUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("custom-{stamp}-{counter}")
+fn new_custom_id() -> Result<String, String> {
+    Ok(format!("custom-{}", random_uuid()?))
 }
 
 fn backup_available(config: &Path, selected: &profile::ActiveProfile) -> bool {
@@ -501,7 +502,7 @@ fn status_at_for(
     let managed = load_managed(config, selected)?;
     let missing = missing_at_for(root, config, selected)?;
 
-    let bangs: Vec<BangState> = all_bangs(config)
+    let bangs: Vec<BangState> = all_bangs(config)?
         .into_iter()
         .map(|bang| BangState {
             selected: existing_keywords
@@ -517,7 +518,7 @@ fn status_at_for(
 
     Ok(BangsStatus {
         bangs,
-        chrome_running: !isolated() && chrome_running(),
+        chrome_running: crate::chrome::is_running(),
         backup_available: backup_available(config, selected),
         managed_count: managed.rows.len(),
         profile_name: selected.name.clone(),
@@ -532,16 +533,13 @@ fn status_at(root: &Path, config: &Path) -> Result<BangsStatus, String> {
     status_at_for(root, config, &selected)
 }
 
-fn resolve(config: &Path, id: &str) -> Option<BangDef> {
-    all_bangs(config).into_iter().find(|bang| bang.id == id)
-}
-
 fn apply_at_for(
     root: &Path,
     config: &Path,
     selected: &profile::ActiveProfile,
     ids: &[String],
 ) -> Result<BangsStatus, String> {
+    crate::chrome::ensure_chrome_closed()?;
     let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
@@ -550,12 +548,25 @@ fn apply_at_for(
     ensure_backup_for(root, config, selected)?;
     let existing = read_keywords(&db)?;
     let mut managed = load_managed(config, selected)?;
+    let managed_before = managed.clone();
     let stamp = now_filetime();
 
-    let desired: Vec<BangDef> = ids
-        .iter()
-        .filter_map(|id| resolve(config, id))
-        .collect();
+    let available = all_bangs(config)?;
+    let mut desired = Vec::with_capacity(ids.len());
+    for id in ids {
+        let bang = available
+            .iter()
+            .find(|bang| &bang.id == id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown bang: {id}"))?;
+        if desired.iter().any(|existing: &BangDef| existing.id == bang.id) {
+            return Err(format!("Bang {id} was selected more than once."));
+        }
+        desired.push(bang);
+    }
+    if let Some(keyword) = duplicate_keyword(&desired) {
+        return Err(format!("The selection contains “{keyword}” twice."));
+    }
 
     // Keywords that did not exist before are the only rows we may adopt into
     // the managed manifest; pre-existing user rows stay untouched.
@@ -598,11 +609,17 @@ fn apply_at_for(
             sql_text(ORIGIN_URL),
             stamp,
             stamp,
-            sql_text(&new_sync_guid())
+            sql_text(&new_sync_guid()?)
         ));
     }
 
     // Drop Chromify rows that are no longer selected.
+    let removed: Vec<ManagedRow> = managed
+        .rows
+        .iter()
+        .filter(|entry| !desired.iter().any(|bang| bang.keyword == entry.keyword))
+        .cloned()
+        .collect();
     managed.rows.retain(|entry| {
         let keep = desired.iter().any(|bang| bang.keyword == entry.keyword);
         if !keep {
@@ -622,21 +639,51 @@ fn apply_at_for(
     // Re-read rows so the manifest tracks only rows owned by Chromify in this
     // exact database. A matching SQLite id alone is never sufficient.
     let after = read_keywords(&db)?;
+    for entry in &managed_before.rows {
+        let should_remain = desired.iter().any(|bang| bang.keyword == entry.keyword);
+        let still_present = after
+            .iter()
+            .any(|row| row_matches_managed(row, entry));
+        if should_remain && !still_present {
+            return Err(format!(
+                "Chrome did not apply the update for {}; refusing to report success.",
+                entry.keyword
+            ));
+        }
+        if !should_remain && still_present {
+            return Err(format!(
+                "Chrome did not delete {}; refusing to report success.",
+                entry.keyword
+            ));
+        }
+    }
+    for entry in &removed {
+        if after
+            .iter()
+            .any(|row| row_matches_managed(row, entry))
+        {
+            return Err(format!(
+                "Chrome did not delete {}; refusing to report success.",
+                entry.keyword
+            ));
+        }
+    }
     for keyword in &newly_inserted {
-        if let Some(row) = after
+        let row = after
             .iter()
             .find(|row| &row.keyword == keyword && row.is_chromify_owned())
+            .ok_or_else(|| {
+                format!("Chrome did not insert {keyword}; refusing to report success.")
+            })?;
+        if !managed
+            .rows
+            .iter()
+            .any(|entry| row_matches_managed(row, entry))
         {
-            if !managed
-                .rows
-                .iter()
-                .any(|entry| row_matches_managed(row, entry))
-            {
-                managed.rows.push(ManagedRow {
-                    id: row.id,
-                    keyword: keyword.clone(),
-                });
-            }
+            managed.rows.push(ManagedRow {
+                id: row.id,
+                keyword: keyword.clone(),
+            });
         }
     }
     // Forget rows that vanished or whose keyword/origin no longer matches.
@@ -671,24 +718,39 @@ fn reset_at_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<BangsStatus, String> {
+    crate::chrome::ensure_chrome_closed()?;
     let db = web_data_path_for(root, selected)?;
-    if db.is_file() {
-        let managed = load_managed(config, selected)?;
-        let mut statements = String::from("BEGIN;\n");
-        for entry in &managed.rows {
-            statements.push_str(&format!(
-                "DELETE FROM keywords WHERE id={} AND keyword={} AND originating_url={};\n",
-                entry.id,
-                sql_text(&entry.keyword),
-                sql_text(ORIGIN_URL)
-            ));
-        }
-        statements.push_str("COMMIT;\n");
-        run_sql(&db, &statements)?;
+    if !db.is_file() {
+        return Err("Chrome's Web Data database was not found; refusing to clear bangs.".to_string());
     }
+    let managed = load_managed(config, selected)?;
+    let mut statements = String::from("BEGIN;\n");
+    for entry in &managed.rows {
+        statements.push_str(&format!(
+            "DELETE FROM keywords WHERE id={} AND keyword={} AND originating_url={};\n",
+            entry.id,
+            sql_text(&entry.keyword),
+            sql_text(ORIGIN_URL)
+        ));
+    }
+    statements.push_str("COMMIT;\n");
+    run_sql(&db, &statements)?;
+
+    // A successful sqlite exit is not enough: verify that none of the rows
+    // Chromify owned survive. Otherwise a no-op delete could be reported as a
+    // successful reset.
+    let after = read_keywords(&db)?;
+    if managed
+        .rows
+        .iter()
+        .any(|entry| after.iter().any(|row| row_matches_managed(row, entry)))
+    {
+        return Err("Chrome did not remove all Chromify-managed bang rows.".to_string());
+    }
+
     save_managed(config, selected, &Managed::default())?;
     state::update_bangs_for_profile(config, &selected.dir, Vec::new())?;
-    let _ = state::clear_sync_state(config);
+    state::clear_sync_state(config)?;
     status_at_for(root, config, selected)
 }
 
@@ -751,13 +813,13 @@ pub fn bangs_add_custom(
     let url = validate_url(&url)?;
 
     let config = config_dir()?;
-    let existing = all_bangs(&config);
+    let existing = all_bangs(&config)?;
     if let Some(existing) = existing.iter().find(|item| item.keyword == keyword) {
         return Err(format!("“{}” is already in the list.", existing.keyword));
     }
-    let mut custom = load_custom(&config);
+    let mut custom = load_custom(&config)?;
     custom.push(CustomBang {
-        id: new_custom_id(),
+        id: new_custom_id()?,
         keyword,
         name,
         url,
@@ -771,9 +833,6 @@ pub fn bangs_add_custom(
 
 #[tauri::command]
 pub fn bangs_apply(ids: Vec<String>, profile_dir: Option<String>) -> Result<BangsStatus, String> {
-    if !isolated() && chrome_running() {
-        return Err("Chrome is running. Quit it or use Restart, then try again.".to_string());
-    }
     let root = chrome_root()?;
     let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     apply_at_for(&root, &config_dir()?, &selected, &ids)
@@ -793,21 +852,32 @@ fn sync_edited_row(
     old_keyword: &str,
     new: &BangDef,
 ) -> Result<(), String> {
-    if !isolated() && chrome_running() {
-        return Ok(());
-    }
+    crate::chrome::ensure_chrome_closed()?;
     let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
-        return Ok(());
+        return Err("Chrome's Web Data database was not found; refusing to edit a bang.".to_string());
     }
     let mut managed = load_managed(config, selected)?;
     let Some(entry) = managed
         .rows
-        .iter_mut()
+        .iter()
         .find(|entry| entry.keyword == old_keyword)
+        .cloned()
     else {
+        // The configuration edit still applies to a bang that has not been
+        // applied; there is no Chrome row to update in that case.
         return Ok(());
     };
+
+    let before = read_keywords(&db)?;
+    if !before
+        .iter()
+        .any(|row| row.id == entry.id && row.keyword == entry.keyword && row.is_chromify_owned())
+    {
+        return Err(format!(
+            "The managed Chrome row for {old_keyword} was not found; refusing to report an edit."
+        ));
+    }
     let stamp = now_filetime();
     run_sql(
         &db,
@@ -822,7 +892,21 @@ fn sync_edited_row(
             sql_text(ORIGIN_URL)
         ),
     )?;
-    entry.keyword = new.keyword.clone();
+    let after = read_keywords(&db)?;
+    if !after.iter().any(|row| {
+        row.id == entry.id && row.keyword == new.keyword && row.is_chromify_owned()
+    }) {
+        return Err(format!(
+            "Chrome did not apply the edit for {old_keyword}; refusing to report success."
+        ));
+    }
+    if let Some(managed_entry) = managed
+        .rows
+        .iter_mut()
+        .find(|managed_entry| managed_entry.keyword == old_keyword)
+    {
+        managed_entry.keyword = new.keyword.clone();
+    }
     save_managed(config, selected, &managed)
 }
 
@@ -832,18 +916,26 @@ fn remove_managed_row(
     selected: &profile::ActiveProfile,
     keyword: &str,
 ) -> Result<(), String> {
-    if !isolated() && chrome_running() {
-        return Ok(());
-    }
+    crate::chrome::ensure_chrome_closed()?;
     let db = web_data_path_for(root, selected)?;
     if !db.is_file() {
-        return Ok(());
+        return Err("Chrome's Web Data database was not found; refusing to delete a bang.".to_string());
     }
     let mut managed = load_managed(config, selected)?;
     let Some(index) = managed.rows.iter().position(|entry| entry.keyword == keyword) else {
+        // Deleting an unapplied custom bang only changes the configuration.
         return Ok(());
     };
     let entry = managed.rows[index].clone();
+    let before = read_keywords(&db)?;
+    if !before
+        .iter()
+        .any(|row| row.id == entry.id && row.keyword == entry.keyword && row.is_chromify_owned())
+    {
+        return Err(format!(
+            "The managed Chrome row for {keyword} was not found; refusing to report a delete."
+        ));
+    }
     run_sql(
         &db,
         &format!(
@@ -853,6 +945,15 @@ fn remove_managed_row(
             sql_text(ORIGIN_URL)
         ),
     )?;
+    let after = read_keywords(&db)?;
+    if after
+        .iter()
+        .any(|row| row.id == entry.id && row.keyword == entry.keyword && row.is_chromify_owned())
+    {
+        return Err(format!(
+            "Chrome did not delete the managed row for {keyword}; refusing to report success."
+        ));
+    }
     managed.rows.remove(index);
     save_managed(config, selected, &managed)
 }
@@ -869,8 +970,9 @@ fn edit_at(
     let keyword = normalize_keyword(short_name)?;
     let name = validate_name(name)?;
     let url = validate_url(url)?;
+    crate::chrome::ensure_chrome_closed()?;
 
-    let bangs = all_bangs(config);
+    let bangs = all_bangs(config)?;
     let target = bangs
         .iter()
         .find(|bang| bang.id == id)
@@ -888,7 +990,7 @@ fn edit_at(
     }
 
     if target.builtin {
-        let mut overrides = load_overrides(config);
+        let mut overrides = load_overrides(config)?;
         let edited = BangOverride {
             id: id.to_string(),
             keyword: keyword.clone(),
@@ -901,7 +1003,7 @@ fn edit_at(
         }
         save_overrides(config, &overrides)?;
     } else {
-        let mut custom = load_custom(config);
+        let mut custom = load_custom(config)?;
         let entry = custom
             .iter_mut()
             .find(|entry| entry.id == id)
@@ -912,13 +1014,13 @@ fn edit_at(
         save_custom(config, &custom)?;
     }
 
-    let mut snapshot = state::load_bangs(config, &selected.dir)?;
-    if let Some(entry) = snapshot.iter_mut().find(|entry| entry.id == id) {
-        entry.keyword = keyword.clone();
-        entry.name = name.clone();
-        entry.url = url.clone();
-        state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
-    }
+    state::update_bangs_with(config, &selected.dir, |snapshot| {
+        if let Some(entry) = snapshot.iter_mut().find(|entry| entry.id == id) {
+            entry.keyword = keyword.clone();
+            entry.name = name.clone();
+            entry.url = url.clone();
+        }
+    })?;
 
     sync_edited_row(
         root,
@@ -943,7 +1045,8 @@ fn delete_custom_at(
     selected: &profile::ActiveProfile,
     id: &str,
 ) -> Result<BangsStatus, String> {
-    let mut custom = load_custom(config);
+    crate::chrome::ensure_chrome_closed()?;
+    let mut custom = load_custom(config)?;
     let index = custom
         .iter()
         .position(|entry| entry.id == id)
@@ -951,12 +1054,9 @@ fn delete_custom_at(
     let removed = custom.remove(index);
     save_custom(config, &custom)?;
 
-    let mut snapshot = state::load_bangs(config, &selected.dir)?;
-    let before = snapshot.len();
-    snapshot.retain(|entry| entry.id != id);
-    if snapshot.len() != before {
-        state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
-    }
+    state::update_bangs_with(config, &selected.dir, |snapshot| {
+        snapshot.retain(|entry| entry.id != id);
+    })?;
 
     remove_managed_row(root, config, selected, &removed.keyword)?;
     status_at_for(root, config, selected)
@@ -1006,9 +1106,10 @@ fn import_at(
         ));
     }
 
-    let mut overrides = load_overrides(config);
-    let mut custom = load_custom(config);
+    let mut overrides = load_overrides(config)?;
+    let mut custom = load_custom(config)?;
     let mut seen: Vec<String> = Vec::new();
+    let mut seen_ids: Vec<String> = Vec::new();
 
     for entry in bundle.bangs {
         let keyword = normalize_keyword(&entry.keyword)?;
@@ -1019,6 +1120,12 @@ fn import_at(
         }
         seen.push(keyword.clone());
         let id = entry.id.unwrap_or_default();
+        if !id.is_empty() {
+            if seen_ids.iter().any(|existing| existing == &id) {
+                return Err(format!("The bang file contains ID {id} more than once."));
+            }
+            seen_ids.push(id.clone());
+        }
         let builtin = BUILTINS.iter().any(|item| item.id == id);
 
         if builtin {
@@ -1047,7 +1154,7 @@ fn import_at(
             }
             None => {
                 let id = if id.is_empty() {
-                    new_custom_id()
+                    new_custom_id()?
                 } else {
                     id
                 };
@@ -1069,24 +1176,15 @@ fn import_at(
     save_overrides(config, &overrides)?;
     save_custom(config, &custom)?;
 
-    let mut snapshot = state::load_bangs(config, &selected.dir)?;
-    let mut changed = false;
-    for entry in snapshot.iter_mut() {
-        if let Some(imported) = composed.iter().find(|bang| bang.id == entry.id) {
-            if entry.keyword != imported.keyword
-                || entry.name != imported.name
-                || entry.url != imported.url
-            {
+    state::update_bangs_with(config, &selected.dir, |snapshot| {
+        for entry in snapshot.iter_mut() {
+            if let Some(imported) = composed.iter().find(|bang| bang.id == entry.id) {
                 entry.keyword = imported.keyword.clone();
                 entry.name = imported.name.clone();
                 entry.url = imported.url.clone();
-                changed = true;
             }
         }
-    }
-    if changed {
-        state::update_bangs_for_profile(config, &selected.dir, snapshot)?;
-    }
+    })?;
 
     status_at_for(root, config, selected)
 }
@@ -1144,6 +1242,20 @@ fn restore_rows_at_for(
     selected: &profile::ActiveProfile,
     missing: &[SnapshotBang],
 ) -> Result<usize, String> {
+    restore_rows_at_for_checked(root, config, selected, missing, crate::chrome::try_is_running)
+}
+
+fn restore_rows_at_for_checked<FR>(
+    root: &Path,
+    config: &Path,
+    selected: &profile::ActiveProfile,
+    missing: &[SnapshotBang],
+    is_running: FR,
+) -> Result<usize, String>
+where
+    FR: FnOnce() -> Result<bool, String>,
+{
+    crate::chrome::ensure_chrome_closed_with(is_running)?;
     if missing.is_empty() {
         return Ok(0);
     }
@@ -1170,7 +1282,7 @@ fn restore_rows_at_for(
             sql_text(ORIGIN_URL),
             stamp,
             stamp,
-            sql_text(&new_sync_guid())
+            sql_text(&new_sync_guid()?)
         ));
         inserted.push(bang.keyword.clone());
     }
@@ -1182,16 +1294,17 @@ fn restore_rows_at_for(
         .rows
         .retain(|entry| after.iter().any(|row| row_matches_managed(row, entry)));
     for keyword in &inserted {
-        if let Some(row) = after
+        let row = after
             .iter()
             .find(|row| &row.keyword == keyword && row.is_chromify_owned())
-        {
-            managed.rows.retain(|entry| entry.keyword != *keyword);
-            managed.rows.push(ManagedRow {
-                id: row.id,
-                keyword: keyword.clone(),
-            });
-        }
+            .ok_or_else(|| {
+                format!("Chrome did not restore {keyword}; refusing to report success.")
+            })?;
+        managed.rows.retain(|entry| entry.keyword != *keyword);
+        managed.rows.push(ManagedRow {
+            id: row.id,
+            keyword: keyword.clone(),
+        });
     }
     save_managed(config, selected, &managed)?;
     Ok(inserted.len())
@@ -1209,19 +1322,25 @@ fn restore_missing_with_timeout_for<FR, FQ, FO>(
     open: FO,
 ) -> Result<RestoreOutcome, String>
 where
-    FR: Fn() -> bool,
-    FQ: Fn(),
+    FR: Fn() -> Result<bool, String>,
+    FQ: Fn() -> Result<(), String>,
     FO: Fn() -> Result<(), String>,
 {
-    let was_running = is_running();
+    let was_running = is_running()?;
     if was_running {
-        quit();
-        crate::chrome::wait_until_closed(timeout, &is_running)?;
+        quit()?;
+        crate::chrome::wait_until_closed_checked(timeout, &is_running)?;
     }
 
     let missing = missing_at_for(root, config, selected)?;
-    let restored = restore_rows_at_for(root, config, selected, &missing)?;
-    let _ = state::clear_sync_state(config);
+    let restored = restore_rows_at_for_checked(
+        root,
+        config,
+        selected,
+        &missing,
+        || is_running(),
+    )?;
+    state::clear_sync_state(config)?;
 
     if was_running {
         open()?;
@@ -1242,8 +1361,8 @@ fn restore_missing_with_timeout<FR, FQ, FO>(
     open: FO,
 ) -> Result<RestoreOutcome, String>
 where
-    FR: Fn() -> bool,
-    FQ: Fn(),
+    FR: Fn() -> Result<bool, String>,
+    FQ: Fn() -> Result<(), String>,
     FO: Fn() -> Result<(), String>,
 {
     let selected = profile::try_active_profile(root)?;
@@ -1268,7 +1387,7 @@ fn restore_missing_for(
         config,
         selected,
         Duration::from_secs(10),
-        crate::chrome::is_running,
+        crate::chrome::try_is_running,
         crate::chrome::quit,
         crate::chrome::open,
     )
@@ -1483,7 +1602,7 @@ mod tests {
         assert!(!status.bangs.iter().any(|bang| bang.keyword == "!ya"));
 
         // The override persists and applying uses the edited keyword.
-        let reloaded = all_bangs(&config);
+        let reloaded = all_bangs(&config).unwrap();
         assert_eq!(
             reloaded.iter().find(|bang| bang.id == "ya").unwrap().keyword,
             "!y"
@@ -1495,6 +1614,7 @@ mod tests {
 
         // Unedited built-ins keep their hard-coded defaults.
         assert!(all_bangs(&config)
+            .unwrap()
             .iter()
             .any(|bang| bang.id == "g" && bang.keyword == "!g"));
 
@@ -1837,8 +1957,8 @@ mod tests {
             &root,
             &config,
             Duration::from_millis(200),
-            || false,
-            || {},
+            || Ok(false),
+            || Ok(()),
             || Ok(()),
         )
         .expect("restore");
@@ -1862,8 +1982,8 @@ mod tests {
             &root,
             &config,
             Duration::from_millis(150),
-            || true,
-            || {},
+            || Ok(true),
+            || Ok(()),
             || Ok(()),
         );
         assert!(result.is_err(), "restore must stop after the timeout");
@@ -2033,6 +2153,195 @@ mod stage1_regression_tests {
         let result = apply_at_for(&root, &config, &selected("Default"), &["yt".to_string()]);
         assert!(result.is_err());
         assert_eq!(fs::read(&outside_db).unwrap(), before);
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+mod stage2_regression_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const SCHEMA: &str = "CREATE TABLE keywords (id INTEGER PRIMARY KEY, short_name VARCHAR NOT NULL, keyword VARCHAR NOT NULL, favicon_url VARCHAR NOT NULL, url VARCHAR NOT NULL, originating_url VARCHAR, safe_for_autoreplace INTEGER, created_by_policy INTEGER, is_active INTEGER, last_modified INTEGER, date_created INTEGER, sync_guid VARCHAR);";
+
+    struct OverrideReset;
+    impl Drop for OverrideReset {
+        fn drop(&mut self) {
+            crate::chrome::set_chrome_running_override(None);
+        }
+    }
+
+    fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-stage2-bangs-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("chrome");
+        let config = base.join("config");
+        fs::create_dir_all(root.join("Default")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        run_sql(&root.join("Default/Web Data"), SCHEMA).unwrap();
+        (base, root, config)
+    }
+
+    fn selected() -> profile::ActiveProfile {
+        profile::ActiveProfile {
+            dir: "Default".to_string(),
+            name: "Default".to_string(),
+        }
+    }
+
+    fn snapshot_bang() -> SnapshotBang {
+        SnapshotBang {
+            id: "yt".to_string(),
+            keyword: "!yt".to_string(),
+            name: "YouTube".to_string(),
+            url: "https://www.youtube.com/results?search_query={searchTerms}".to_string(),
+            builtin: true,
+        }
+    }
+
+    #[test]
+    fn sync_guids_use_system_randomness_and_have_uuid_v4_bits() {
+        assert_eq!(
+            uuid_v4_from_bytes([0_u8; 16]),
+            "00000000-0000-4000-8000-000000000000"
+        );
+        let mut values = HashSet::new();
+        for _ in 0..64 {
+            let guid = new_sync_guid().expect("system randomness");
+            assert_eq!(guid.len(), 36);
+            assert_eq!(guid.as_bytes()[14], b'4');
+            assert!(matches!(guid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+            values.insert(guid);
+        }
+        assert_eq!(values.len(), 64, "random UUIDs collided");
+
+        let mut custom_ids = HashSet::new();
+        for _ in 0..64 {
+            let id = new_custom_id().expect("system randomness");
+            assert!(id.starts_with("custom-"));
+            let uuid = &id["custom-".len()..];
+            assert_eq!(uuid.len(), 36);
+            assert_eq!(uuid.as_bytes()[14], b'4');
+            custom_ids.insert(id);
+        }
+        assert_eq!(custom_ids.len(), 64, "random custom IDs collided");
+    }
+
+    #[test]
+    fn corrupt_configuration_and_invalid_selections_never_touch_web_data() {
+        let (base, root, config) = fixture("checked-configuration");
+        let _reset = OverrideReset;
+        crate::chrome::set_chrome_running_override(Some(Ok(false)));
+        let selected = selected();
+        let db = root.join("Default/Web Data");
+        let before = fs::read(&db).unwrap();
+
+        let damaged = b"{not json".to_vec();
+        fs::write(config.join(CUSTOM_FILE), &damaged).unwrap();
+        assert!(load_custom(&config).is_err());
+        assert!(all_bangs(&config).is_err());
+        assert!(apply_at_for(&root, &config, &selected, &["yt".to_string()]).is_err());
+        assert_eq!(fs::read(config.join(CUSTOM_FILE)).unwrap(), damaged);
+        assert_eq!(fs::read(&db).unwrap(), before);
+
+        fs::write(config.join(CUSTOM_FILE), b"[]").unwrap();
+        let unknown = apply_at_for(&root, &config, &selected, &["not-a-bang".to_string()])
+            .unwrap_err();
+        assert!(unknown.contains("Unknown bang"));
+        let duplicate = apply_at_for(
+            &root,
+            &config,
+            &selected,
+            &["yt".to_string(), "yt".to_string()],
+        )
+        .unwrap_err();
+        assert!(duplicate.contains("more than once"));
+        assert_eq!(fs::read(&db).unwrap(), before);
+
+        fs::write(config.join(OVERRIDES_FILE), b"not json").unwrap();
+        assert!(all_bangs(&config).is_err());
+        assert!(apply_at_for(&root, &config, &selected, &["yt".to_string()]).is_err());
+        assert_eq!(fs::read(&db).unwrap(), before);
+        crate::chrome::set_chrome_running_override(None);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn running_chrome_and_probe_errors_block_every_web_data_mutation() {
+        let (base, root, config) = fixture("running-guard");
+        let _reset = OverrideReset;
+        crate::chrome::set_chrome_running_override(Some(Ok(false)));
+        let selected = selected();
+        apply_at_for(&root, &config, &selected, &["yt".to_string()]).unwrap();
+        let db = root.join("Default/Web Data");
+        let before = fs::read(&db).unwrap();
+        let new = BangDef {
+            id: "yt".to_string(),
+            keyword: "!tube".to_string(),
+            name: "Tube".to_string(),
+            url: "https://www.youtube.com/results?search_query={searchTerms}".to_string(),
+            builtin: true,
+        };
+
+        crate::chrome::set_chrome_running_override(Some(Ok(true)));
+        let edit = sync_edited_row(&root, &config, &selected, "!yt", &new);
+        let delete = remove_managed_row(&root, &config, &selected, "!yt");
+        let reset = reset_at_for(&root, &config, &selected);
+        let restore = restore_rows_at_for(&root, &config, &selected, &[snapshot_bang()]);
+        crate::chrome::set_chrome_running_override(Some(Err("ps unavailable".to_string())));
+        let apply = apply_at_for(&root, &config, &selected, &["gh".to_string()]);
+        let reset_after_probe_error = reset_at_for(&root, &config, &selected);
+        crate::chrome::set_chrome_running_override(None);
+
+        let results: Vec<Result<(), String>> = vec![
+            edit.map(|_| ()),
+            delete.map(|_| ()),
+            reset.map(|_| ()),
+            restore.map(|_| ()),
+            apply.map(|_| ()),
+            reset_after_probe_error.map(|_| ()),
+        ];
+        for result in results {
+            assert!(result.is_err(), "a mutation unexpectedly succeeded");
+        }
+        assert_eq!(fs::read(&db).unwrap(), before);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn missing_database_never_reports_an_edit_delete_or_restore_as_success() {
+        let (base, root, config) = fixture("missing-db-guard");
+        let _reset = OverrideReset;
+        crate::chrome::set_chrome_running_override(Some(Ok(false)));
+        let selected = selected();
+        apply_at_for(&root, &config, &selected, &["yt".to_string()]).unwrap();
+        let db = root.join("Default/Web Data");
+        fs::remove_file(&db).unwrap();
+        let new = BangDef {
+            id: "yt".to_string(),
+            keyword: "!tube".to_string(),
+            name: "Tube".to_string(),
+            url: "https://www.youtube.com/results?search_query={searchTerms}".to_string(),
+            builtin: true,
+        };
+
+        let edit = sync_edited_row(&root, &config, &selected, "!yt", &new);
+        let delete = remove_managed_row(&root, &config, &selected, "!yt");
+        let reset = reset_at_for(&root, &config, &selected);
+        let restore = restore_rows_at_for(&root, &config, &selected, &[snapshot_bang()]);
+        crate::chrome::set_chrome_running_override(None);
+        let results: Vec<Result<(), String>> = vec![
+            edit.map(|_| ()),
+            delete.map(|_| ()),
+            reset.map(|_| ()),
+            restore.map(|_| ()),
+        ];
+        for result in results {
+            assert!(result.is_err(), "a missing database was reported as success");
+        }
         let _ = fs::remove_dir_all(base);
     }
 }

@@ -4,12 +4,70 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_FILE: &str = "profile-state.json";
 const PROFILE_STATE_DIR: &str = "profile-state";
 const SYNC_STATE_FILE: &str = "sync-check-state.json";
+const STATE_LOCK_FILE: &str = ".state.lock";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static STATE_MUTEX: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+
+struct StateFileLock {
+    _file: fs::File,
+}
+
+impl StateFileLock {
+    fn acquire(config: &Path) -> Result<Self, String> {
+        fs::create_dir_all(config)
+            .map_err(|error| format!("Could not create state folder: {error}"))?;
+        let path = config.join(STATE_LOCK_FILE);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| format!("Could not open state lock {}: {error}", path.display()))?;
+        #[cfg(unix)]
+        {
+            // Lock a stable sidecar inode, not profile-state.json: atomic
+            // replacement would otherwise leave other processes locking an
+            // old inode.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(format!(
+                    "Could not lock state file {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+pub(crate) fn with_state_lock<T>(
+    config: &Path,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _mutex = STATE_MUTEX
+        .lock()
+        .map_err(|_| "The state mutex is poisoned.".to_string())?;
+    let _file = StateFileLock::acquire(config)?;
+    operation()
+}
 
 /// Writes `bytes` to `path` atomically: a uniquely named temporary file in the
 /// same directory is written, flushed to disk, given the existing file's
@@ -36,7 +94,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         ".{name}.tmp-{}-{stamp}-{counter}",
         std::process::id()
     ));
-    let existing_permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let existing_permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "Could not inspect existing state file {}: {error}",
+                path.display()
+            ))
+        }
+    };
 
     let result = (|| -> Result<(), String> {
         let mut file = OpenOptions::new()
@@ -57,10 +124,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         fs::rename(&temp, path)
             .map_err(|error| format!("Could not replace {}: {error}", path.display()))?;
-        // Best effort: make the rename durable too.
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        // Make the rename durable too; a durability failure must not be
+        // hidden behind a successful return.
+        let dir = fs::File::open(parent)
+            .map_err(|error| format!("Could not open state folder {}: {error}", parent.display()))?;
+        dir.sync_all()
+            .map_err(|error| format!("Could not sync state folder {}: {error}", parent.display()))?;
         Ok(())
     })();
 
@@ -144,11 +213,20 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn read_global_snapshot_checked(config: &Path) -> Result<Snapshot, String> {
+    let path = config.join(SNAPSHOT_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Could not read state snapshot {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Snapshot::default()),
+        Err(error) => Err(format!("Could not read state snapshot {}: {error}", path.display())),
+    }
+}
+
 fn read_global_snapshot(config: &Path) -> Snapshot {
-    fs::read_to_string(config.join(SNAPSHOT_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    // Read-only compatibility API. Writers use the checked variant below so a
+    // corrupt or unreadable snapshot can never be silently replaced.
+    read_global_snapshot_checked(config).unwrap_or_default()
 }
 
 fn profile_bangs_path(config: &Path, profile_dir: &str) -> Result<PathBuf, String> {
@@ -180,7 +258,7 @@ pub fn load_bangs(config: &Path, profile_dir: &str) -> Result<Vec<SnapshotBang>,
             if profile_dir == "Default" {
                 // Backward-compatible migration/fallback for the old global
                 // snapshot. It is deliberately not used for other profiles.
-                Ok(read_global_snapshot(config).bangs)
+                Ok(read_global_snapshot_checked(config)?.bangs)
             } else {
                 Ok(Vec::new())
             }
@@ -213,7 +291,46 @@ pub fn update_bangs_for_profile(
     profile_dir: &str,
     bangs: Vec<SnapshotBang>,
 ) -> Result<(), String> {
-    save_bangs(config, profile_dir, bangs)
+    with_state_lock(config, || {
+        if profile_dir == "Default" {
+            // Keep the legacy global snapshot and the per-profile representation
+            // in one locked RMW cycle, without disturbing policies or mode.
+            let mut snapshot = load_checked(config)?;
+            snapshot.bangs = bangs;
+            snapshot.updated_at = now_secs();
+            save_unlocked(config, &snapshot)
+        } else {
+            save_bangs(config, profile_dir, bangs)
+        }
+    })
+}
+
+/// Runs a bang snapshot read-modify-write cycle while holding both the
+/// in-process mutex and the inter-process flock. Callers must not perform the
+/// read separately: doing so would reintroduce a lost-update race.
+pub fn update_bangs_with(
+    config: &Path,
+    profile_dir: &str,
+    update: impl FnOnce(&mut Vec<SnapshotBang>),
+) -> Result<(), String> {
+    with_state_lock(config, || {
+        let mut bangs = load_bangs(config, profile_dir)?;
+        update(&mut bangs);
+        if profile_dir == "Default" {
+            let mut snapshot = load_checked(config)?;
+            snapshot.bangs = bangs;
+            snapshot.updated_at = now_secs();
+            save_unlocked(config, &snapshot)
+        } else {
+            save_bangs(config, profile_dir, bangs)
+        }
+    })
+}
+
+fn load_checked(config: &Path) -> Result<Snapshot, String> {
+    let mut snapshot = read_global_snapshot_checked(config)?;
+    snapshot.bangs = load_bangs(config, "Default")?;
+    Ok(snapshot)
 }
 
 /// Loads the global snapshot for policies/resource mode. For compatibility,
@@ -227,7 +344,7 @@ pub fn load(config: &Path) -> Snapshot {
     snapshot
 }
 
-pub fn save(config: &Path, snapshot: &Snapshot) -> Result<(), String> {
+fn save_unlocked(config: &Path, snapshot: &Snapshot) -> Result<(), String> {
     let path = config.join(SNAPSHOT_FILE);
     let raw = serde_json::to_string_pretty(snapshot)
         .map_err(|error| format!("Could not encode the snapshot: {error}"))?;
@@ -238,50 +355,109 @@ pub fn save(config: &Path, snapshot: &Snapshot) -> Result<(), String> {
     save_bangs(config, "Default", snapshot.bangs.clone())
 }
 
+pub fn save(config: &Path, snapshot: &Snapshot) -> Result<(), String> {
+    with_state_lock(config, || save_unlocked(config, snapshot))
+}
+
 /// Compatibility wrapper: the old global bangs update belongs to `Default`.
 pub fn update_bangs(config: &Path, bangs: Vec<SnapshotBang>) -> Result<(), String> {
     update_bangs_for_profile(config, "Default", bangs)
 }
 
+fn update_snapshot_with(
+    config: &Path,
+    update: impl FnOnce(&mut Snapshot),
+) -> Result<(), String> {
+    with_state_lock(config, || {
+        let mut snapshot = load_checked(config)?;
+        update(&mut snapshot);
+        snapshot.updated_at = now_secs();
+        save_unlocked(config, &snapshot)
+    })
+}
+
 pub fn update_policies(config: &Path, policies: Vec<String>) -> Result<(), String> {
-    let mut snapshot = load(config);
-    snapshot.policies = policies;
-    snapshot.updated_at = now_secs();
-    save(config, &snapshot)
+    update_snapshot_with(config, |snapshot| snapshot.policies = policies)
 }
 
 pub fn load_resource_mode(config: &Path) -> ResourceMode {
     load(config).resource_mode
 }
 
+pub fn load_resource_mode_checked(config: &Path) -> Result<ResourceMode, String> {
+    Ok(load_checked(config)?.resource_mode)
+}
+
 pub fn save_resource_mode(config: &Path, mode: ResourceMode) -> Result<(), String> {
-    let mut snapshot = load(config);
-    snapshot.resource_mode = mode;
-    snapshot.updated_at = now_secs();
-    save(config, &snapshot)
+    update_snapshot_with(config, |snapshot| snapshot.resource_mode = mode)
+}
+
+fn read_sync_state_checked(config: &Path) -> Result<SyncState, String> {
+    let path = config.join(SYNC_STATE_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Could not read sync state {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SyncState::default()),
+        Err(error) => Err(format!("Could not read sync state {}: {error}", path.display())),
+    }
 }
 
 pub fn load_sync_state(config: &Path) -> SyncState {
-    fs::read_to_string(config.join(SYNC_STATE_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    // Compatibility for read-only callers. The notification transaction uses
+    // the checked variant so malformed state cannot cause a duplicate notice.
+    read_sync_state_checked(config).unwrap_or_default()
 }
 
-pub fn save_sync_state(config: &Path, state: &SyncState) -> Result<(), String> {
+fn write_sync_state_unlocked(config: &Path, state: &SyncState) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(state)
         .map_err(|error| format!("Could not encode the sync state: {error}"))?;
     write_atomic(&config.join(SYNC_STATE_FILE), raw.as_bytes())
         .map_err(|error| format!("Could not save the sync state: {error}"))
 }
 
-pub fn clear_sync_state(config: &Path) -> Result<(), String> {
+fn clear_sync_state_unlocked(config: &Path) -> Result<(), String> {
     let path = config.join(SYNC_STATE_FILE);
-    if path.is_file() {
-        fs::remove_file(path)
-            .map_err(|error| format!("Could not remove the sync state: {error}"))?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove the sync state: {error}")),
     }
-    Ok(())
+}
+
+// These two helpers are deliberately crate-visible only for a caller that
+// already holds `with_state_lock`; using them without that guard would reopen
+// the cross-process notification race.
+pub(crate) fn load_sync_state_for_update(config: &Path) -> Result<SyncState, String> {
+    read_sync_state_checked(config)
+}
+
+pub(crate) fn save_sync_state_unlocked(config: &Path, state: &SyncState) -> Result<(), String> {
+    write_sync_state_unlocked(config, state)
+}
+
+pub(crate) fn clear_sync_state_unlocked_for_update(config: &Path) -> Result<(), String> {
+    clear_sync_state_unlocked(config)
+}
+
+pub fn save_sync_state(config: &Path, state: &SyncState) -> Result<(), String> {
+    with_state_lock(config, || write_sync_state_unlocked(config, state))
+}
+
+pub fn clear_sync_state(config: &Path) -> Result<(), String> {
+    with_state_lock(config, || clear_sync_state_unlocked(config))
+}
+
+/// Atomically updates the sync bookkeeping under the same lock used by all
+/// other state writers.
+pub fn update_sync_state(
+    config: &Path,
+    update: impl FnOnce(&mut SyncState),
+) -> Result<(), String> {
+    with_state_lock(config, || {
+        let mut state = read_sync_state_checked(config)?;
+        update(&mut state);
+        write_sync_state_unlocked(config, &state)
+    })
 }
 
 /// A stable fingerprint for a set of missing keywords.
@@ -395,6 +571,70 @@ mod tests {
             .filter(|name| name.contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn bang_read_modify_write_cycles_are_serialized() {
+        let config = temp_config("locked-rmw");
+        let mut workers = Vec::new();
+        for index in 0..8 {
+            let config = config.clone();
+            workers.push(std::thread::spawn(move || {
+                let keyword = format!("!key{index}");
+                update_bangs_with(&config, "Default", |bangs| {
+                    bangs.push(bang(&keyword));
+                })
+                .unwrap();
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let snapshot = load(&config);
+        assert_eq!(snapshot.bangs.len(), 8, "a locked update was lost");
+        let mut keywords: Vec<&str> = snapshot
+            .bangs
+            .iter()
+            .map(|entry| entry.keyword.as_str())
+            .collect();
+        keywords.sort_unstable();
+        keywords.dedup();
+        assert_eq!(keywords.len(), 8);
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn corrupt_snapshot_is_not_silently_replaced_during_an_update() {
+        let config = temp_config("corrupt-update");
+        let path = config.join(SNAPSHOT_FILE);
+        fs::write(&path, b"not json").unwrap();
+        assert!(update_policies(&config, vec!["lens".to_string()]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_flock_excludes_a_second_file_description() {
+        use std::os::fd::AsRawFd;
+
+        let config = temp_config("flock");
+        let guard = StateFileLock::acquire(&config).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(config.join(STATE_LOCK_FILE))
+            .unwrap();
+        let blocked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(blocked, 0, "a second flock unexpectedly succeeded");
+        drop(guard);
+        let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(acquired, 0, "flock was not released");
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
         let _ = fs::remove_dir_all(&config);
     }
 

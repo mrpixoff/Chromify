@@ -19,16 +19,16 @@ pub struct ChromeStatus {
 }
 
 impl ChromeStatus {
-    fn current() -> Self {
-        Self {
-            running: chrome_is_running(),
-            version: installed_version(),
-        }
+    fn current() -> Result<Self, String> {
+        Ok(Self {
+            running: try_is_running()?,
+            version: installed_version()?,
+        })
     }
 }
 
 #[tauri::command]
-pub fn chrome_status() -> ChromeStatus {
+pub fn chrome_status() -> Result<ChromeStatus, String> {
     ChromeStatus::current()
 }
 
@@ -62,26 +62,39 @@ fn ephemeral_args(dir: &Path) -> Vec<String> {
     ]
 }
 
+fn remove_ephemeral_dir(dir: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Could not remove ephemeral profile {}: {error}",
+            dir.display()
+        )),
+    }
+}
+
 /// Waits for Chrome to exit, then deletes the throwaway profile. Kept as a
 /// separate helper so cleanup can be tested without launching a browser.
-fn cleanup_when<F>(dir: PathBuf, wait: F)
+/// The caller must retain tracking when either operation fails.
+fn cleanup_when<F>(dir: PathBuf, wait: F) -> Result<(), String>
 where
-    F: FnOnce(),
+    F: FnOnce() -> Result<(), String>,
 {
-    wait();
-    let _ = fs::remove_dir_all(&dir);
+    wait()?;
+    remove_ephemeral_dir(&dir)
 }
 
 fn track_file(config: &Path) -> PathBuf {
     config.join(EPHEMERAL_TRACK_FILE)
 }
 
-fn load_tracked_ephemeral(file: &Path) -> Vec<PathBuf> {
-    fs::read_to_string(file)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .map(|list| list.into_iter().map(PathBuf::from).collect())
-        .unwrap_or_default()
+fn read_tracked_ephemeral(file: &Path) -> Result<Vec<PathBuf>, String> {
+    match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Could not read the ephemeral profile list: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("Could not read the ephemeral profile list: {error}")),
+    }
 }
 
 fn save_tracked_ephemeral(file: &Path, dirs: &[PathBuf]) -> Result<(), String> {
@@ -102,23 +115,29 @@ fn save_tracked_ephemeral(file: &Path, dirs: &[PathBuf]) -> Result<(), String> {
         .map_err(|error| format!("Could not save the ephemeral list: {error}"))
 }
 
-fn track_ephemeral(config: &Path, dir: &Path) {
+fn track_ephemeral(config: &Path, dir: &Path) -> Result<(), String> {
     let file = track_file(config);
-    let mut dirs = load_tracked_ephemeral(&file);
-    if !dirs.iter().any(|tracked| tracked == dir) {
-        dirs.push(dir.to_path_buf());
-        let _ = save_tracked_ephemeral(&file, &dirs);
-    }
+    state::with_state_lock(config, || {
+        let mut dirs = read_tracked_ephemeral(&file)?;
+        if !dirs.iter().any(|tracked| tracked == dir) {
+            dirs.push(dir.to_path_buf());
+            save_tracked_ephemeral(&file, &dirs)?;
+        }
+        Ok(())
+    })
 }
 
-fn untrack_ephemeral(config: &Path, dir: &Path) {
+fn untrack_ephemeral(config: &Path, dir: &Path) -> Result<(), String> {
     let file = track_file(config);
-    let mut dirs = load_tracked_ephemeral(&file);
-    let before = dirs.len();
-    dirs.retain(|tracked| tracked != dir);
-    if dirs.len() != before {
-        let _ = save_tracked_ephemeral(&file, &dirs);
-    }
+    state::with_state_lock(config, || {
+        let mut dirs = read_tracked_ephemeral(&file)?;
+        let before = dirs.len();
+        dirs.retain(|tracked| tracked != dir);
+        if dirs.len() != before {
+            save_tracked_ephemeral(&file, &dirs)?;
+        }
+        Ok(())
+    })
 }
 
 fn is_ephemeral_under(base: &Path, dir: &Path) -> bool {
@@ -140,51 +159,67 @@ fn args_use_profile(processes: &str, dir: &Path) -> bool {
     })
 }
 
-fn process_uses_profile(dir: &Path) -> bool {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
-        // If process state cannot be inspected, keep the folder rather than
-        // deleting a profile Chrome may still be using.
-        return true;
-    };
-    args_use_profile(&String::from_utf8_lossy(&output.stdout), dir)
+fn process_uses_profile(dir: &Path) -> Result<bool, String> {
+    let output = Command::new("ps")
+        .args(["-axo", "command="])
+        .output()
+        .map_err(|error| format!("Could not inspect ephemeral Chrome processes: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not inspect ephemeral Chrome processes (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(args_use_profile(
+        &String::from_utf8_lossy(&output.stdout),
+        dir,
+    ))
 }
 
 /// Deletes tracked ephemeral profiles that no Chrome process is using anymore.
 /// Entries that are still in use stay tracked for a later start.
-fn cleanup_abandoned_in<F>(base: &Path, config: &Path, in_use: F) -> usize
+fn cleanup_abandoned_in<F>(base: &Path, config: &Path, in_use: F) -> Result<usize, String>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> Result<bool, String>,
 {
     let file = track_file(config);
-    let tracked = load_tracked_ephemeral(&file);
-    let mut kept = Vec::new();
-    let mut removed = 0;
-    for dir in tracked {
-        if !is_ephemeral_under(base, &dir) {
-            // Ignore anything that is not a direct child of the temp folder.
-            continue;
-        }
-        if in_use(&dir) {
-            kept.push(dir);
-            continue;
-        }
-        if dir.exists() {
-            match fs::remove_dir_all(&dir) {
-                Ok(()) => removed += 1,
-                Err(_) => kept.push(dir),
+    state::with_state_lock(config, || {
+        let tracked = read_tracked_ephemeral(&file)?;
+        let mut kept = Vec::new();
+        let mut removed = 0;
+        for dir in tracked {
+            if !is_ephemeral_under(base, &dir) {
+                // Ignore anything that is not a direct child of the temp folder.
+                continue;
+            }
+            if in_use(&dir)? {
+                kept.push(dir);
+                continue;
+            }
+            match fs::symlink_metadata(&dir) {
+                Ok(_) => {
+                    remove_ephemeral_dir(&dir)?;
+                    removed += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Could not inspect ephemeral profile {}: {error}",
+                        dir.display()
+                    ));
+                }
             }
         }
-    }
-    let _ = save_tracked_ephemeral(&file, &kept);
-    removed
+        save_tracked_ephemeral(&file, &kept)?;
+        Ok(removed)
+    })
 }
 
 /// Called once on app start. A still-running ephemeral Chrome window keeps its
 /// profile for the next start; folders Chrome already left are removed.
-pub fn cleanup_abandoned_ephemeral_profiles() -> usize {
-    let Ok(config) = state::config_dir() else {
-        return 0;
-    };
+pub fn cleanup_abandoned_ephemeral_profiles() -> Result<usize, String> {
+    let config = state::config_dir()?;
     cleanup_abandoned_in(Path::new("/tmp"), &config, process_uses_profile)
 }
 
@@ -197,17 +232,22 @@ fn launch_ephemeral_blocking() -> Result<String, String> {
     fs::create_dir_all(&dir)
         .map_err(|error| format!("could not create the ephemeral profile: {error}"))?;
 
-    let tracked_config = state::config_dir().ok();
-    if let Some(config) = &tracked_config {
-        track_ephemeral(config, &dir);
-    }
+    let tracked_config = state::config_dir()?;
+    track_ephemeral(&tracked_config, &dir)?;
 
     let mut child = match Command::new("open").args(ephemeral_args(&dir)).spawn() {
         Ok(child) => child,
         Err(error) => {
-            let _ = fs::remove_dir_all(&dir);
-            if let Some(config) = &tracked_config {
-                untrack_ephemeral(config, &dir);
+            if let Err(cleanup_error) = remove_ephemeral_dir(&dir) {
+                // Keep the tracking entry so the next app start can retry.
+                return Err(format!(
+                    "could not open Google Chrome: {error}; {cleanup_error}; the profile remains tracked"
+                ));
+            }
+            if let Err(untrack_error) = untrack_ephemeral(&tracked_config, &dir) {
+                return Err(format!(
+                    "could not open Google Chrome: {error}; could not update ephemeral tracking: {untrack_error}"
+                ));
             }
             return Err(format!("could not open Google Chrome: {error}"));
         }
@@ -215,11 +255,20 @@ fn launch_ephemeral_blocking() -> Result<String, String> {
 
     let cleanup_dir = dir.clone();
     thread::spawn(move || {
-        cleanup_when(cleanup_dir.clone(), move || {
-            let _ = child.wait();
+        let cleanup = cleanup_when(cleanup_dir.clone(), move || {
+            child
+                .wait()
+                .map(|_| ())
+                .map_err(|error| format!("Could not wait for ephemeral Chrome: {error}"))
         });
-        if let Some(config) = &tracked_config {
-            untrack_ephemeral(config, &cleanup_dir);
+        if let Err(error) = cleanup {
+            // Do not untrack a profile that may still be in use or could not
+            // be removed; startup cleanup will retry it later.
+            eprintln!("Could not clean up ephemeral Chrome profile: {error}");
+            return;
+        }
+        if let Err(error) = untrack_ephemeral(&tracked_config, &cleanup_dir) {
+            eprintln!("Could not update ephemeral profile tracking: {error}");
         }
     });
 
@@ -227,18 +276,22 @@ fn launch_ephemeral_blocking() -> Result<String, String> {
 }
 
 fn restart_chrome_blocking() -> Result<ChromeStatus, String> {
-    if chrome_is_running() {
+    if try_is_running()? {
         // A graceful SIGTERM lets Chrome finish writing its profile.
-        let _ = Command::new("killall")
+        let status = Command::new("killall")
             .args(["-TERM", "Google Chrome"])
-            .status();
+            .status()
+            .map_err(|error| format!("could not ask Chrome to quit: {error}"))?;
+        if !status.success() {
+            return Err(format!("could not ask Chrome to quit (status {status})."));
+        }
 
         let deadline = Instant::now() + Duration::from_secs(8);
-        while chrome_is_running() && Instant::now() < deadline {
+        while try_is_running()? && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(180));
         }
 
-        if chrome_is_running() {
+        if try_is_running()? {
             return Err("Google Chrome did not close in time. Quit it manually and try again."
                 .to_string());
         }
@@ -254,32 +307,109 @@ fn restart_chrome_blocking() -> Result<ChromeStatus, String> {
     }
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !chrome_is_running() && Instant::now() < deadline {
+    while !try_is_running()? && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(120));
     }
 
-    Ok(ChromeStatus::current())
+    ChromeStatus::current()
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHROME_RUNNING_OVERRIDE: std::cell::RefCell<Option<Result<bool, String>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_chrome_running_override(value: Option<Result<bool, String>>) {
+    CHROME_RUNNING_OVERRIDE.with(|slot| *slot.borrow_mut() = value);
+}
+
+/// Checks process state without converting an inspection failure into
+/// `false`. The mutation guard uses this checked form directly.
+pub(crate) fn try_is_running() -> Result<bool, String> {
+    #[cfg(test)]
+    if let Some(result) = CHROME_RUNNING_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return result;
+    }
+
+    let output = Command::new("ps")
+        .args(["-axo", "comm="])
+        .output()
+        .map_err(|error| format!("Could not inspect running Chrome processes: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not inspect running Chrome processes (ps status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(process_list_has_chrome(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 fn chrome_is_running() -> bool {
-    let output = match Command::new("ps").args(["-axo", "comm="]).output() {
-        Ok(output) => output,
-        Err(_) => return false,
-    };
-
-    process_list_has_chrome(&String::from_utf8_lossy(&output.stdout))
+    // A boolean compatibility wrapper must fail closed: an unknown process
+    // state is treated as running, never as permission to mutate Web Data.
+    try_is_running().unwrap_or(true)
 }
 
-/// Public wrapper used by the snapshot restore flow and the background check.
+/// Public wrapper used by read-only status displays and background checks.
 pub fn is_running() -> bool {
     chrome_is_running()
 }
 
+/// The single guard used before every live `Web Data` mutation. It deliberately
+/// has no isolated-profile bypass: a test root is still a real database and an
+/// inability to inspect Chrome is an error, not permission to write.
+pub(crate) fn ensure_chrome_closed() -> Result<(), String> {
+    ensure_chrome_closed_with(try_is_running)
+}
+
+pub(crate) fn ensure_chrome_closed_with<F>(is_running: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<bool, String>,
+{
+    match is_running() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("Chrome is running. Quit it or use Restart, then try again.".to_string()),
+        Err(error) => Err(format!(
+            "Could not verify that Chrome is closed; refusing to modify Web Data: {error}"
+        )),
+    }
+}
+
 /// Asks Chrome to quit gracefully. Never escalates to SIGKILL.
-pub fn quit() {
-    let _ = Command::new("/usr/bin/osascript")
+pub fn quit() -> Result<(), String> {
+    let status = Command::new("/usr/bin/osascript")
         .args(["-e", "tell application \"Google Chrome\" to quit"])
-        .status();
+        .status()
+        .map_err(|error| format!("Could not ask Chrome to quit: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("macOS refused to quit Chrome (status {status})."))
+    }
+}
+
+/// Checked form used by restore: process-inspection errors are returned
+/// immediately instead of being mistaken for a closed browser.
+pub fn wait_until_closed_checked<F>(timeout: Duration, is_running: &F) -> Result<(), String>
+where
+    F: Fn() -> Result<bool, String>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut running = is_running()?;
+    while running && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        running = is_running()?;
+    }
+    if running {
+        Err("Google Chrome did not close in time. Quit it manually and try again.".to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// Waits for the main Chrome process to exit, polling the injected predicate.
@@ -287,15 +417,7 @@ pub fn wait_until_closed<F>(timeout: Duration, is_running: &F) -> Result<(), Str
 where
     F: Fn() -> bool,
 {
-    let deadline = Instant::now() + timeout;
-    while is_running() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(200));
-    }
-    if is_running() {
-        Err("Google Chrome did not close in time. Quit it manually and try again.".to_string())
-    } else {
-        Ok(())
-    }
+    wait_until_closed_checked(timeout, &|| Ok(is_running()))
 }
 
 pub fn open() -> Result<(), String> {
@@ -321,9 +443,9 @@ fn process_list_has_chrome(processes: &str) -> bool {
     })
 }
 
-fn installed_version() -> Option<String> {
+fn installed_version() -> Result<Option<String>, String> {
     if !Path::new(CHROME_APP).exists() {
-        return None;
+        return Ok(None);
     }
 
     let output = Command::new("defaults")
@@ -333,14 +455,20 @@ fn installed_version() -> Option<String> {
             "CFBundleShortVersionString",
         ])
         .output()
-        .ok()?;
-
+        .map_err(|error| format!("Could not read the Chrome version: {error}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "Could not read the Chrome version (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!version.is_empty()).then_some(version)
+    if version.is_empty() {
+        Err("Could not read the Chrome version: defaults returned an empty value.".to_string())
+    } else {
+        Ok(Some(version))
+    }
 }
 
 /// Parses `ps -axo pid=,comm=` output and returns only Chrome renderer PIDs.
@@ -358,12 +486,19 @@ fn renderer_pids_from(processes: &str) -> Vec<u32> {
         .collect()
 }
 
-fn renderer_pids() -> Vec<u32> {
-    let output = match Command::new("ps").args(["-axo", "pid=,comm="]).output() {
-        Ok(output) => output,
-        Err(_) => return Vec::new(),
-    };
-    renderer_pids_from(&String::from_utf8_lossy(&output.stdout))
+fn renderer_pids() -> Result<Vec<u32>, String> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,comm="])
+        .output()
+        .map_err(|error| format!("Could not inspect Chrome renderer processes: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not inspect Chrome renderer processes (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(renderer_pids_from(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// `-b` moves a process to the Efficiency cores, `-B` to the Performance
@@ -388,21 +523,35 @@ where
     }
 }
 
-fn apply_scheduler_with<F>(mode: ResourceMode, run: F)
+fn apply_scheduler_with<F>(mode: ResourceMode, mut run: F) -> Result<(), String>
 where
-    F: FnMut(&str, u32),
+    F: FnMut(&str, u32) -> Result<(), String>,
 {
-    apply_scheduler_to(mode, &renderer_pids(), run);
+    let Some(flag) = scheduler_flag(mode) else {
+        return Ok(());
+    };
+    for pid in renderer_pids()? {
+        run(flag, pid)?;
+    }
+    Ok(())
 }
 
-/// Best-effort scheduler hint for already-running renderers. No sudo, no
-/// SIGKILL: if `taskpolicy` refuses a PID, Chromify silently leaves it alone.
-pub fn set_renderer_policy(mode: ResourceMode) {
+/// Applies a scheduler hint to already-running renderers without sudo or
+/// SIGKILL. Failures are returned rather than silently claiming success.
+pub fn set_renderer_policy(mode: ResourceMode) -> Result<(), String> {
     apply_scheduler_with(mode, |flag, pid| {
-        let _ = Command::new("/usr/bin/taskpolicy")
+        let status = Command::new("/usr/bin/taskpolicy")
             .args([flag, "-p", &pid.to_string()])
-            .status();
-    });
+            .status()
+            .map_err(|error| format!("Could not set renderer policy for PID {pid}: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "taskpolicy refused renderer policy for PID {pid} (status {status})."
+            ))
+        }
+    })
 }
 
 #[cfg(test)]
@@ -534,10 +683,31 @@ mod tests {
         assert!(dir.is_dir());
 
         let waited = std::cell::Cell::new(false);
-        cleanup_when(dir.clone(), || waited.set(true));
+        cleanup_when(dir.clone(), || {
+            waited.set(true);
+            Ok(())
+        })
+        .unwrap();
 
         assert!(waited.get());
         assert!(!dir.exists(), "the ephemeral folder must be removed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_ephemeral_wait_keeps_the_profile_for_later_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-ephemeral-wait-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("profile");
+        fs::create_dir_all(&dir).unwrap();
+
+        let result = cleanup_when(dir.clone(), || Err("wait failed".to_string()));
+        assert!(result.is_err());
+        assert!(dir.exists(), "a failed wait must not delete a live profile");
+        remove_ephemeral_dir(&dir).unwrap();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -570,18 +740,18 @@ mod tests {
         ];
         save_tracked_ephemeral(&track_file(&config), &tracked).unwrap();
 
-        let removed = cleanup_abandoned_in(&temp_root, &config, |dir| dir == active);
+        let removed = cleanup_abandoned_in(&temp_root, &config, |dir| Ok(dir == active)).unwrap();
         assert_eq!(removed, 1);
         assert!(!abandoned.exists());
         assert!(active.exists(), "a profile still used by Chrome is kept");
         assert!(unrelated.exists(), "non-ephemeral folders are never deleted");
         assert!(outside.exists(), "folders outside the temp root are never deleted");
 
-        let remaining = load_tracked_ephemeral(&track_file(&config));
+        let remaining = read_tracked_ephemeral(&track_file(&config)).unwrap();
         assert_eq!(remaining, vec![active.clone()]);
 
         // Once Chrome is gone too, the next start removes it.
-        assert_eq!(cleanup_abandoned_in(&temp_root, &config, |_| false), 1);
+        assert_eq!(cleanup_abandoned_in(&temp_root, &config, |_| Ok(false)).unwrap(), 1);
         assert!(!active.exists());
         assert!(!track_file(&config).exists());
 

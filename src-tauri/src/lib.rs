@@ -23,17 +23,60 @@ struct ResetOutcome {
 
 #[tauri::command]
 fn reset_all() -> Result<ResetOutcome, String> {
-    let agent_removed = sync_agent::remove().is_ok();
-    let google_agents_restored = google_agents::reset().is_ok();
-    let policies = policies::reset_policies()?;
+    let mut errors = Vec::new();
+
+    let agent_removed = match sync_agent::remove() {
+        Ok(()) => true,
+        Err(error) => {
+            errors.push(format!("Could not remove the sync agent: {error}"));
+            false
+        }
+    };
+    let google_agents_restored = match google_agents::reset() {
+        Ok(_) => true,
+        Err(error) => {
+            errors.push(format!("Could not restore Google agents: {error}"));
+            false
+        }
+    };
+    let policies = match policies::reset_policies() {
+        Ok(status) => Some(status),
+        Err(error) => {
+            errors.push(format!("Could not reset Chrome policies: {error}"));
+            None
+        }
+    };
     // Resource policies have their own switch: Reset All always returns it to
     // `off` and releases renderer processes from the efficiency class.
-    let _ = policies::reset_resource_mode();
-    chrome::set_renderer_policy(state::ResourceMode::Off);
-    // Restoring the icon and clearing bangs are best-effort: a missing Chrome
-    // or profile must not block clearing policies.
-    let icon_restored = icon::restore_icon().is_ok();
-    let bangs_cleared = bangs::bangs_reset(None).is_ok();
+    if let Err(error) = policies::reset_resource_mode() {
+        errors.push(format!("Could not reset resource policies: {error}"));
+    }
+    if let Err(error) = chrome::set_renderer_policy(state::ResourceMode::Off) {
+        errors.push(format!("Could not reset renderer policies: {error}"));
+    }
+    let icon_restored = match icon::restore_icon() {
+        Ok(_) => true,
+        Err(error) => {
+            errors.push(format!("Could not restore the Chrome icon: {error}"));
+            false
+        }
+    };
+    let bangs_cleared = match bangs::bangs_reset(None) {
+        Ok(_) => true,
+        Err(error) => {
+            errors.push(format!("Could not clear bangs: {error}"));
+            false
+        }
+    };
+
+    // Do not return a successful-looking ResetOutcome when any subsystem
+    // failed. Every subsystem was attempted so one error does not hide another.
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let Some(policies) = policies else {
+        return Err("Reset All did not produce a policy status.".to_string());
+    };
     Ok(ResetOutcome {
         policies,
         icon_restored,
@@ -98,7 +141,9 @@ pub fn run() {
         .setup(|app| {
             // Clean up one-off Chrome profiles that previous runs could not
             // delete because Chromify exited before the Chrome window closed.
-            let _ = chrome::cleanup_abandoned_ephemeral_profiles();
+            if let Err(error) = chrome::cleanup_abandoned_ephemeral_profiles() {
+                return Err(std::io::Error::other(error).into());
+            }
             #[cfg(target_os = "macos")]
             {
                 use tauri::Manager;

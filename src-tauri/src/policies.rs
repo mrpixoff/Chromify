@@ -73,7 +73,7 @@ fn apply_resource_policies(mode: ResourceMode) -> Result<(), String> {
     for (key, value) in resource_targets(mode) {
         match value {
             Some(value) => write_value(key, &value.to_plist())?,
-            None => delete_key(key),
+            None => delete_key(key)?,
         }
     }
     Ok(())
@@ -81,8 +81,9 @@ fn apply_resource_policies(mode: ResourceMode) -> Result<(), String> {
 
 /// Removes every resource-mode policy and stores `off`. Used by Reset All.
 pub fn reset_resource_mode() -> Result<(), String> {
+    ensure_backup()?;
     for key in RESOURCE_KEYS {
-        delete_key(key);
+        delete_key(key)?;
     }
     let config = config_dir()?;
     crate::state::save_resource_mode(&config, ResourceMode::Off)
@@ -95,11 +96,10 @@ pub struct ResourceModeStatus {
 }
 
 #[tauri::command]
-pub fn resource_mode_status() -> ResourceModeStatus {
-    let mode = config_dir()
-        .map(|config| crate::state::load_resource_mode(&config))
-        .unwrap_or_default();
-    ResourceModeStatus { mode }
+pub fn resource_mode_status() -> Result<ResourceModeStatus, String> {
+    let config = config_dir()?;
+    let mode = crate::state::load_resource_mode_checked(&config)?;
+    Ok(ResourceModeStatus { mode })
 }
 
 #[tauri::command]
@@ -107,7 +107,7 @@ pub fn set_resource_mode(mode: ResourceMode) -> Result<ResourceModeStatus, Strin
     apply_resource_policies(mode)?;
     let config = config_dir()?;
     crate::state::save_resource_mode(&config, mode)?;
-    crate::chrome::set_renderer_policy(mode);
+    crate::chrome::set_renderer_policy(mode)?;
     Ok(ResourceModeStatus { mode })
 }
 
@@ -276,12 +276,34 @@ pub struct PolicyStatus {
     pub backup_available: bool,
 }
 
+#[cfg(test)]
+fn defaults_command() -> Command {
+    let program = std::env::var_os("CHROMIFY_DEFAULTS_COMMAND")
+        .unwrap_or_else(|| "/usr/bin/defaults".into());
+    Command::new(program)
+}
+
+#[cfg(not(test))]
+fn defaults_command() -> Command {
+    Command::new("/usr/bin/defaults")
+}
+
 fn config_dir() -> Result<PathBuf, String> {
     crate::state::config_dir()
 }
 
 fn backup_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("backup.plist"))
+}
+
+fn backup_available() -> Result<bool, String> {
+    let path = backup_path()?;
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(format!("Policy backup is not a regular file: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Could not inspect policy backup {}: {error}", path.display())),
+    }
 }
 
 fn find_tweak(id: &str) -> Option<&'static Tweak> {
@@ -299,19 +321,19 @@ fn tweak_enabled(dict: &Dictionary, tweak: &Tweak) -> bool {
         .all(|(key, expected)| dict.get(key).is_some_and(|value| expected.matches(value)))
 }
 
-fn enabled_ids() -> Vec<String> {
-    let dict = read_domain();
-    TWEAKS
+fn enabled_ids() -> Result<Vec<String>, String> {
+    let dict = read_domain()?;
+    Ok(TWEAKS
         .iter()
         .filter(|tweak| tweak_enabled(&dict, tweak))
         .map(|tweak| tweak.id.to_string())
-        .collect()
+        .collect())
 }
 
-fn persist_snapshot() {
-    if let Ok(config) = config_dir() {
-        let _ = crate::state::update_policies(&config, enabled_ids());
-    }
+fn persist_snapshot() -> Result<(), String> {
+    let config = config_dir()?;
+    let policies = enabled_ids()?;
+    crate::state::update_policies(&config, policies)
 }
 
 #[cfg(test)]
@@ -335,24 +357,48 @@ fn restore_targets(backup: &Dictionary) -> Vec<(&'static str, Option<Value>)> {
         .collect()
 }
 
-fn read_domain() -> Dictionary {
-    let output = Command::new("/usr/bin/defaults")
+fn export_domain_bytes_using(mut command: Command) -> Result<Vec<u8>, String> {
+    let output = command
         .args(["export", DOMAIN, "-"])
-        .output();
-    if let Ok(output) = output {
-        if output.status.success() {
-            if let Ok(value) = Value::from_reader(std::io::Cursor::new(output.stdout)) {
-                if let Some(dict) = value.as_dictionary() {
-                    return dict.clone();
-                }
-            }
-        }
+        .output()
+        .map_err(|error| format!("Could not export the Chrome policies: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "macOS refused to export the Chrome policies (status {}): {}",
+            output.status,
+            detail.trim()
+        ));
     }
-    Dictionary::new()
+    if output.stdout.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err("macOS returned an empty Chrome policy plist.".to_string());
+    }
+    Ok(output.stdout)
+}
+
+fn export_domain_bytes() -> Result<Vec<u8>, String> {
+    export_domain_bytes_using(defaults_command())
+}
+
+fn parse_domain_plist(bytes: &[u8]) -> Result<Dictionary, String> {
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err("The Chrome policy plist is empty.".to_string());
+    }
+    let value = Value::from_reader(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("The Chrome policy plist is invalid: {error}"))?;
+    value
+        .as_dictionary()
+        .cloned()
+        .ok_or_else(|| "The Chrome policy plist is not a dictionary.".to_string())
+}
+
+fn read_domain() -> Result<Dictionary, String> {
+    let bytes = export_domain_bytes()?;
+    parse_domain_plist(&bytes)
 }
 
 fn write_value(key: &str, value: &Value) -> Result<(), String> {
-    let mut command = Command::new("/usr/bin/defaults");
+    let mut command = defaults_command();
     command.args(["write", DOMAIN, key]);
     match value {
         Value::Boolean(flag) => {
@@ -386,52 +432,55 @@ fn write_value(key: &str, value: &Value) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err("macOS refused to write the Chrome preference.".to_string())
+        Err(format!(
+            "macOS refused to write Chrome preference {key} (status {status})."
+        ))
     }
 }
 
-fn delete_key(key: &str) {
-    let _ = Command::new("/usr/bin/defaults")
+fn delete_key(key: &str) -> Result<(), String> {
+    let status = defaults_command()
         .args(["delete", DOMAIN, key])
-        .status();
+        .status()
+        .map_err(|error| format!("Could not delete Chrome preference {key}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "macOS refused to delete Chrome preference {key} (status {status})."
+        ))
+    }
 }
 
 fn ensure_backup() -> Result<(), String> {
     let path = backup_path()?;
-    if path.is_file() {
+    if backup_available()? {
+        // Never replace a damaged restore point with a fresh export.
+        read_backup()?;
         return Ok(());
     }
 
-    let exported = Command::new("/usr/bin/defaults")
-        .args(["export", DOMAIN, "-"])
-        .output();
-
-    let bytes = match exported {
-        Ok(output) if output.status.success() => output.stdout,
-        _ => {
-            let mut dict = Dictionary::new();
-            dict.insert("chromify.empty".to_string(), Value::Boolean(true));
-            let mut bytes = Vec::new();
-            Value::Dictionary(dict)
-                .to_writer_xml(&mut bytes)
-                .map_err(|error| format!("Could not create the policy backup: {error}"))?;
-            bytes
-        }
-    };
-
-    fs::write(&path, bytes).map_err(|error| format!("Could not save the policy backup: {error}"))
+    let bytes = export_domain_bytes()?;
+    // Validate before creating the file. In particular, a failed export must
+    // never turn into a plausible but empty backup which reset later trusts.
+    parse_domain_plist(&bytes)
+        .map_err(|error| format!("Refusing to save the policy backup: {error}"))?;
+    crate::state::write_atomic(&path, &bytes)
+        .map_err(|error| format!("Could not save the policy backup: {error}"))
 }
 
-fn read_backup() -> Option<Dictionary> {
-    let path = backup_path().ok()?;
-    let value = Value::from_file(path).ok()?;
-    value.as_dictionary().cloned()
+fn read_backup() -> Result<Dictionary, String> {
+    let path = backup_path()?;
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("Could not read the policy backup {}: {error}", path.display()))?;
+    parse_domain_plist(&bytes)
+        .map_err(|error| format!("Invalid policy backup {}: {error}", path.display()))
 }
 
 #[tauri::command]
-pub fn policies_status() -> PolicyStatus {
-    let dict = read_domain();
-    PolicyStatus {
+pub fn policies_status() -> Result<PolicyStatus, String> {
+    let dict = read_domain()?;
+    Ok(PolicyStatus {
         tweaks: TWEAKS
             .iter()
             .map(|tweak| TweakState {
@@ -440,8 +489,8 @@ pub fn policies_status() -> PolicyStatus {
                 enabled: tweak_enabled(&dict, tweak),
             })
             .collect(),
-        backup_available: backup_path().map(|path| path.is_file()).unwrap_or(false),
-    }
+        backup_available: backup_available()?,
+    })
 }
 
 #[tauri::command]
@@ -455,18 +504,18 @@ pub fn set_policy(id: String, enabled: bool) -> Result<PolicyStatus, String> {
         }
     } else {
         for (key, _) in tweak.keys {
-            delete_key(key);
+            delete_key(key)?;
         }
     }
 
-    persist_snapshot();
-    Ok(policies_status())
+    persist_snapshot()?;
+    policies_status()
 }
 
 #[tauri::command]
 pub fn reset_policies() -> Result<PolicyStatus, String> {
     ensure_backup()?;
-    let backup = read_backup().unwrap_or_default();
+    let backup = read_backup()?;
 
     for (key, value) in restore_targets(&backup) {
         // Ignore the marker used for an originally-empty domain.
@@ -475,12 +524,12 @@ pub fn reset_policies() -> Result<PolicyStatus, String> {
         }
         match value {
             Some(value) => write_value(key, &value)?,
-            None => delete_key(key),
+            None => delete_key(key)?,
         }
     }
 
-    persist_snapshot();
-    Ok(policies_status())
+    persist_snapshot()?;
+    policies_status()
 }
 
 #[cfg(test)]
@@ -575,6 +624,24 @@ mod tests {
 
         assert_eq!(current.get("MetricsReportingEnabled").unwrap().as_boolean(), Some(true));
         assert!(!current.contains_key("PromotionsEnabled"));
+    }
+
+    #[test]
+    fn policy_export_and_plist_reads_fail_closed() {
+        let refused = export_domain_bytes_using(Command::new("/bin/false")).unwrap_err();
+        assert!(refused.contains("refused to export"), "{refused}");
+        let empty = export_domain_bytes_using(Command::new("/bin/true")).unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+
+        let invalid = export_domain_bytes_using(Command::new("/bin/echo")).unwrap();
+        assert!(parse_domain_plist(&invalid).is_err());
+        assert!(parse_domain_plist(b"").is_err());
+
+        let mut valid = Vec::new();
+        Value::Dictionary(dict_with(&[("MetricsReportingEnabled", Value::Boolean(false))]))
+            .to_writer_xml(&mut valid)
+            .unwrap();
+        assert!(parse_domain_plist(&valid).is_ok());
     }
 
     #[test]
@@ -818,7 +885,7 @@ mod tests {
     #[test]
     #[ignore = "touches the real com.google.Chrome preferences domain"]
     fn live_roundtrip_all_tweaks() {
-        let before = read_domain();
+        let before = read_domain().expect("read domain");
         let baseline: Vec<(&'static str, Option<Value>)> =
             known_keys().map(|key| (key, before.get(key).cloned())).collect();
 
@@ -829,14 +896,14 @@ mod tests {
             }
         }
 
-        let applied = read_domain();
+        let applied = read_domain().expect("read applied domain");
         for tweak in TWEAKS {
             assert!(tweak_enabled(&applied, tweak), "tweak {} did not apply", tweak.id);
         }
         eprintln!("applied {} tweaks", TWEAKS.len());
 
         reset_policies().expect("reset policies");
-        let after = read_domain();
+        let after = read_domain().expect("read restored domain");
         for (key, value) in baseline {
             assert_eq!(after.get(key), value.as_ref(), "key {key} was not restored");
         }

@@ -162,7 +162,7 @@ fn quote_sql_string(value: &str) -> String {
 
 fn sqlite3_output(db: &Path, sql: &str) -> Result<String, String> {
     let output = Command::new("/usr/bin/sqlite3")
-        .args(["-batch"])
+        .args(["-batch", "-bail"])
         .arg(db)
         .arg(sql)
         .stdin(Stdio::null())
@@ -200,6 +200,17 @@ pub fn validate_web_data(db: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Distinguishes a damaged/incompatible live database from an operational
+/// failure such as a missing sqlite3 binary or an unwritable safety folder.
+/// Only the former permits the raw-byte safety-copy fallback.
+fn is_damaged_web_data_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("file is not a database")
+        || error.contains("database disk image is malformed")
+        || error.contains("failed the sqlite integrity check")
+        || error.contains("has no keywords table")
+}
+
 /// Copies a live SQLite database with the Online Backup API (the sqlite3
 /// `.backup` command), validates the copy, then atomically renames it into
 /// place. Unlike copying the file bytes this is consistent even while Chrome
@@ -223,7 +234,7 @@ pub fn sqlite_backup(source: &Path, dest: &Path) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         let command = format!(".backup {}", quote_sql_string(&temp.to_string_lossy()));
         let output = Command::new("/usr/bin/sqlite3")
-            .args(["-batch"])
+            .args(["-batch", "-bail"])
             .arg(source)
             .arg(&command)
             .stdin(Stdio::null())
@@ -235,16 +246,19 @@ pub fn sqlite_backup(source: &Path, dest: &Path) -> Result<(), String> {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        // Flush the snapshot before it becomes the destination.
-        if let Ok(file) = fs::File::open(&temp) {
-            let _ = file.sync_all();
-        }
+        // Flush the snapshot before it becomes the destination. Failure here
+        // must not be mistaken for a validated, durable backup.
+        let file = fs::File::open(&temp)
+            .map_err(|error| format!("Could not open SQLite backup {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("Could not sync SQLite backup {}: {error}", temp.display()))?;
         validate_web_data(&temp)?;
         fs::rename(&temp, dest)
             .map_err(|error| format!("Could not store Web Data backup: {error}"))?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        let dir = fs::File::open(parent)
+            .map_err(|error| format!("Could not open backup folder {}: {error}", parent.display()))?;
+        dir.sync_all()
+            .map_err(|error| format!("Could not sync backup folder {}: {error}", parent.display()))?;
         Ok(())
     })();
 
@@ -472,11 +486,13 @@ fn stage_file(
 fn replace_file(staged: &Path, live: &Path) -> Result<(), String> {
     fs::rename(staged, live)
         .map_err(|error| format!("Could not replace {}: {error}", live.display()))?;
-    if let Some(parent) = live.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    let parent = live
+        .parent()
+        .ok_or_else(|| format!("Live file has no parent folder: {}", live.display()))?;
+    let dir = fs::File::open(parent)
+        .map_err(|error| format!("Could not open live folder {}: {error}", parent.display()))?;
+    dir.sync_all()
+        .map_err(|error| format!("Could not sync live folder {}: {error}", parent.display()))?;
     Ok(())
 }
 
@@ -503,6 +519,9 @@ pub fn restore_at(
     config: &Path,
     selected: &ActiveProfile,
 ) -> Result<RestoreOutcome, String> {
+    // This function replaces the live Web Data file, so the same checked
+    // guard as bangs mutations is mandatory even for direct internal callers.
+    chrome::ensure_chrome_closed()?;
     let dir = dir_for(config, selected)?;
     let pref_backup = dir.join(PREFERENCES_BACKUP);
     let web_backup = dir.join(WEB_DATA_BACKUP);
@@ -556,12 +575,22 @@ pub fn restore_at(
     }
     if let Some(bytes) = original_web.bytes.as_ref() {
         let safety_web = safety_dir.join("Web Data");
-        // A corrupt live database cannot be copied through SQLite. Preserve
-        // its exact bytes instead of allowing that to block a valid restore.
-        if sqlite_backup(&live_web, &safety_web).is_err() {
-            state::write_atomic(&safety_web, bytes).map_err(|error| {
-                format!("Could not save raw Web Data safety copy: {error}")
-            })?;
+        // A damaged live database cannot be copied through SQLite. Preserve
+        // its exact bytes, but never hide an operational backup failure (for
+        // example, a missing sqlite3 or an unwritable safety folder).
+        if let Err(backup_error) = sqlite_backup(&live_web, &safety_web) {
+            match validate_web_data(&live_web) {
+                Err(validation_error) if is_damaged_web_data_error(&validation_error) => {
+                    state::write_atomic(&safety_web, bytes).map_err(|error| {
+                        format!("Could not save raw Web Data safety copy: {error}")
+                    })?;
+                }
+                _ => {
+                    return Err(format!(
+                        "Could not save the current Web Data safety copy: {backup_error}"
+                    ));
+                }
+            }
         }
         safety_used = true;
     }
@@ -650,9 +679,6 @@ pub fn backup_status(profile_dir: Option<String>) -> Result<BackupStatus, String
 
 #[tauri::command]
 pub fn restore_from_backup(profile_dir: Option<String>) -> Result<RestoreOutcome, String> {
-    if chrome_running() {
-        return Err("Chrome is running. Quit it before restoring from backup.".to_string());
-    }
     let root = chrome_root()?;
     let config = state::config_dir()?;
     let selected = profile::select_checked(&root, profile_dir.as_deref())?;
