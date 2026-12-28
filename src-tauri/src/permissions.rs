@@ -67,8 +67,12 @@ fn chrome_root() -> Result<PathBuf, String> {
         .join("Chrome"))
 }
 
-fn preferences_path(root: &Path, selected: &ActiveProfile) -> PathBuf {
-    selected.path(root).join("Preferences")
+fn preferences_path(
+    root: &Path,
+    selected: &ActiveProfile,
+) -> Result<PathBuf, String> {
+    let profile_dir = selected.path(root)?;
+    profile::resolve_relative_path(&profile_dir, "Preferences")
 }
 
 fn config_dir() -> Result<PathBuf, String> {
@@ -254,21 +258,21 @@ fn reset_at(preferences: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
-fn status_at(root: &Path, selected: &ActiveProfile) -> PermissionsStatus {
-    let preferences = preferences_path(root, selected);
+fn status_at(root: &Path, selected: &ActiveProfile) -> Result<PermissionsStatus, String> {
+    let preferences = preferences_path(root, selected)?;
     let permissions = fs::read_to_string(&preferences)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .map(|value| allowed_permissions(&value))
         .unwrap_or_default();
-    PermissionsStatus {
+    Ok(PermissionsStatus {
         permissions,
         chrome_running: chrome_running(),
         profile_name: selected.name.clone(),
         backup_available: config_dir()
             .map(|dir| backup::preferences_available(&dir, selected))
             .unwrap_or(false),
-    }
+    })
 }
 
 fn require_closed() -> Result<(), String> {
@@ -281,8 +285,8 @@ fn require_closed() -> Result<(), String> {
 #[tauri::command]
 pub fn permissions_status(profile_dir: Option<String>) -> Result<PermissionsStatus, String> {
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
-    Ok(status_at(&root, &selected))
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
+    status_at(&root, &selected)
 }
 
 #[tauri::command]
@@ -293,22 +297,22 @@ pub fn permissions_revoke(
 ) -> Result<PermissionsStatus, String> {
     require_closed()?;
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
-    let preferences = preferences_path(&root, &selected);
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
+    let preferences = preferences_path(&root, &selected)?;
     ensure_backup(&preferences, &config_dir()?, &selected)?;
     revoke_at(&preferences, &permission, &pattern)?;
-    Ok(status_at(&root, &selected))
+    status_at(&root, &selected)
 }
 
 #[tauri::command]
 pub fn permissions_reset(profile_dir: Option<String>) -> Result<PermissionsStatus, String> {
     require_closed()?;
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
-    let preferences = preferences_path(&root, &selected);
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
+    let preferences = preferences_path(&root, &selected)?;
     ensure_backup(&preferences, &config_dir()?, &selected)?;
     reset_at(&preferences)?;
-    Ok(status_at(&root, &selected))
+    status_at(&root, &selected)
 }
 
 #[cfg(test)]
@@ -525,6 +529,7 @@ mod tests {
 
     #[test]
     fn backup_is_created_once_per_profile_and_keeps_the_original_file() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = fixture("backup");
         let path = prefs(&root);
         write_preferences(&path);

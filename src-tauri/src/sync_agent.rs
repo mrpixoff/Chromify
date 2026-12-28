@@ -2,7 +2,7 @@ use crate::bangs;
 use crate::state::{self, SnapshotBang, SyncState};
 use plist::{Dictionary, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,18 +50,14 @@ fn build_plist(program: &str) -> Value {
     Value::Dictionary(dict)
 }
 
-fn uid() -> String {
-    Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "501".to_string())
-}
-
-pub fn enabled() -> bool {
-    agent_path().map(|path| path.is_file()).unwrap_or(false)
+pub fn enabled() -> Result<bool, String> {
+    let path = agent_path()?;
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err("The Chromify LaunchAgent path is not a regular file.".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Could not inspect the Chromify LaunchAgent: {error}")),
+    }
 }
 
 pub fn set_enabled(on: bool) -> Result<bool, String> {
@@ -70,7 +66,71 @@ pub fn set_enabled(on: bool) -> Result<bool, String> {
     } else {
         remove()?;
     }
-    Ok(enabled())
+    enabled()
+}
+
+fn uid() -> Result<String, String> {
+    let output = Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .map_err(|error| format!("Could not determine the macOS user id: {error}"))?;
+    if !output.status.success() {
+        return Err("Could not determine the macOS user id: id failed.".to_string());
+    }
+    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if uid.is_empty() {
+        Err("Could not determine the macOS user id: id returned an empty value.".to_string())
+    } else {
+        Ok(uid)
+    }
+}
+
+fn missing_launchd_job(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("could not find specified service")
+        || detail.contains("no such process")
+        || detail.contains("no such file or directory")
+        || detail.contains("not found")
+}
+
+fn bootout() -> Result<(), String> {
+    let output = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{}/{LABEL}", uid()?)])
+        .output()
+        .map_err(|error| format!("Could not unload the Chromify LaunchAgent: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if missing_launchd_job(&detail) {
+        return Ok(());
+    }
+    Err(format!(
+        "launchd refused to unload the Chromify LaunchAgent (status {}): {}",
+        output.status,
+        detail.trim()
+    ))
+}
+
+fn bootstrap(path: &Path) -> Result<(), String> {
+    let output = Command::new("/bin/launchctl")
+        .args(["bootstrap", &format!("gui/{}", uid()?)])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("Could not load the LaunchAgent: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "launchd refused to load the Chromify LaunchAgent (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 fn install() -> Result<(), String> {
@@ -84,65 +144,71 @@ fn install() -> Result<(), String> {
     build_plist(&program_path())
         .to_writer_xml(&mut bytes)
         .map_err(|error| format!("Could not encode the LaunchAgent: {error}"))?;
-    fs::write(&path, bytes).map_err(|error| format!("Could not write the LaunchAgent: {error}"))?;
+    state::write_atomic(&path, &bytes)
+        .map_err(|error| format!("Could not write the LaunchAgent: {error}"))?;
 
-    // Replace an existing job so launchd picks up the current plist.
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("gui/{}/{LABEL}", uid())])
-        .status();
-    let status = Command::new("/bin/launchctl")
-        .args(["bootstrap", &format!("gui/{}", uid())])
-        .arg(&path)
-        .status()
-        .map_err(|error| format!("Could not load the LaunchAgent: {error}"))?;
-    if !status.success() {
+    // Replace an existing job so launchd picks up the current plist. A job
+    // that was never loaded is harmless; every other bootout error is fatal.
+    bootout()?;
+    if let Err(error) = bootstrap(&path) {
         let _ = fs::remove_file(&path);
-        return Err("launchd refused to load the Chromify LaunchAgent.".to_string());
+        return Err(error);
     }
     Ok(())
 }
 
 pub fn remove() -> Result<(), String> {
     let path = agent_path()?;
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("gui/{}/{LABEL}", uid())])
-        .status();
-    if path.is_file() {
-        fs::remove_file(&path)
-            .map_err(|error| format!("Could not remove the LaunchAgent: {error}"))?;
+    bootout()?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove the LaunchAgent: {error}")),
     }
-    Ok(())
 }
 
-fn system_is_russian() -> bool {
-    Command::new("/usr/bin/defaults")
+fn system_is_russian() -> Result<bool, String> {
+    let output = Command::new("/usr/bin/defaults")
         .args(["read", "-g", "AppleLocale"])
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_lowercase())
-        .map(|locale| locale.starts_with("ru"))
-        .unwrap_or(false)
+        .map_err(|error| format!("Could not read the macOS locale: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not read the macOS locale (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_lowercase()
+        .starts_with("ru"))
 }
 
-fn notification_text(count: usize) -> String {
-    if system_is_russian() {
-        format!("{count} !бэнгов пропали из Chrome. Откройте Chromify, чтобы восстановить.")
+fn notification_text(count: usize) -> Result<String, String> {
+    if system_is_russian()? {
+        Ok(format!("{count} !бэнгов пропали из Chrome. Откройте Chromify, чтобы восстановить."))
     } else {
-        format!("{count} !bangs disappeared from Chrome. Open Chromify to restore them.")
+        Ok(format!("{count} !bangs disappeared from Chrome. Open Chromify to restore them."))
     }
 }
 
-fn notify(count: usize) {
-    let text = notification_text(count)
+fn notify(count: usize) -> Result<(), String> {
+    let text = notification_text(count)?
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     let script = format!(
         "display notification \"{text}\" with title \"Chromify\" sound name \"default\""
     );
-    let _ = Command::new("/usr/bin/osascript")
+    let status = Command::new("/usr/bin/osascript")
         .args(["-e", &script])
-        .status();
+        .status()
+        .map_err(|error| format!("Could not display the sync notification: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("macOS refused to display the sync notification (status {status})."))
+    }
 }
 
 /// Returns the fingerprint that should trigger a notification, or `None` when
@@ -159,38 +225,37 @@ fn notification_fingerprint(previous: Option<&str>, missing: &[SnapshotBang]) ->
 /// notification, then exit.
 pub fn check_sync() -> Result<usize, String> {
     let config = state::config_dir()?;
-    let snapshot = state::load(&config);
-    if snapshot.bangs.is_empty() {
-        let _ = state::clear_sync_state(&config);
-        return Ok(0);
-    }
+    // Keep the database read, decision, notification, and bookkeeping write in
+    // one interprocess transaction. Otherwise a process can notify about a
+    // discrepancy that another process has already resolved while it waited.
+    state::with_state_lock(&config, || {
+        let missing = bangs::missing_bangs()?;
+        if missing.is_empty() {
+            state::clear_sync_state_unlocked_for_update(&config)?;
+            return Ok(0);
+        }
 
-    let missing = bangs::missing_bangs()?;
-    if missing.is_empty() {
-        let _ = state::clear_sync_state(&config);
-        return Ok(0);
-    }
+        let previous = state::load_sync_state_for_update(&config)?;
+        let Some(fingerprint) =
+            notification_fingerprint(previous.last_fingerprint.as_deref(), &missing)
+        else {
+            return Ok(0);
+        };
 
-    let previous = state::load_sync_state(&config);
-    let Some(fingerprint) =
-        notification_fingerprint(previous.last_fingerprint.as_deref(), &missing)
-    else {
-        return Ok(0);
-    };
-
-    notify(missing.len());
-    state::save_sync_state(
-        &config,
-        &SyncState {
-            last_fingerprint: Some(fingerprint),
-            last_notified_at: Some(now_secs()),
-        },
-    )?;
-    Ok(missing.len())
+        notify(missing.len())?;
+        state::save_sync_state_unlocked(
+            &config,
+            &SyncState {
+                last_fingerprint: Some(fingerprint),
+                last_notified_at: Some(now_secs()),
+            },
+        )?;
+        Ok(missing.len())
+    })
 }
 
 #[tauri::command]
-pub fn sync_agent_status() -> bool {
+pub fn sync_agent_status() -> Result<bool, String> {
     enabled()
 }
 

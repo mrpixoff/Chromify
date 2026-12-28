@@ -34,12 +34,8 @@ fn profile_dirs(root: &Path) -> Vec<PathBuf> {
     let mut profiles = Vec::new();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "Default" || name.starts_with("Profile ") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(path) = profile::resolve_profile_dir(root, &name) {
                 profiles.push(path);
             }
         }
@@ -55,7 +51,8 @@ fn dir_size(path: &Path) -> u64 {
     };
     for entry in entries.flatten() {
         let entry_path = entry.path();
-        match entry.metadata() {
+        match fs::symlink_metadata(&entry_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {}
             Ok(meta) if meta.is_dir() => total += dir_size(&entry_path),
             Ok(meta) if meta.is_file() => total += meta.len(),
             _ => {}
@@ -65,12 +62,18 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 fn category_bytes(profiles: &[PathBuf], subpaths: &[&str]) -> u64 {
-    profiles
-        .iter()
-        .flat_map(|profile| subpaths.iter().map(move |subpath| profile.join(subpath)))
-        .filter(|path| path.is_dir())
-        .map(|path| dir_size(&path))
-        .sum()
+    let mut total = 0;
+    for profile_dir in profiles {
+        for subpath in subpaths {
+            let Ok(target) = profile::resolve_relative_path(profile_dir, subpath) else {
+                continue;
+            };
+            if target.is_dir() {
+                total += dir_size(&target);
+            }
+        }
+    }
+    total
 }
 
 /// `root` is the Chrome data folder. Kept as a parameter so the cleaner can be
@@ -94,11 +97,11 @@ fn clean_for_profiles(profiles: &[PathBuf], ids: &[String]) -> Result<(), String
         if !ids.iter().any(|selected| selected == id) {
             continue;
         }
-        for profile in profiles {
+        for profile_dir in profiles {
             for subpath in *subpaths {
-                let target = profile.join(subpath);
-                // Guard: only ever delete inside an existing profile directory.
-                if !target.starts_with(profile) || !target.exists() {
+                let target = profile::resolve_relative_path(profile_dir, subpath)
+                    .map_err(|error| format!("Could not resolve cache path: {error}"))?;
+                if !target.exists() {
                     continue;
                 }
                 if target.is_dir() {
@@ -118,21 +121,22 @@ fn clean_root(root: &Path, ids: &[String]) -> Result<(), String> {
     clean_for_profiles(&profile_dirs(root), ids)
 }
 
-fn scan_selected(root: &Path, dir: &str) -> Vec<(&'static str, u64)> {
-    let profile = root.join(dir);
-    CATEGORIES
+fn scan_selected(root: &Path, dir: &str) -> Result<Vec<(&'static str, u64)>, String> {
+    let profile_dir = profile::resolve_profile_dir(root, dir)?;
+    Ok(CATEGORIES
         .iter()
         .map(|(id, subpaths)| {
             (
                 *id,
-                category_bytes(std::slice::from_ref(&profile), subpaths),
+                category_bytes(std::slice::from_ref(&profile_dir), subpaths),
             )
         })
-        .collect()
+        .collect())
 }
 
 fn clean_selected(root: &Path, dir: &str, ids: &[String]) -> Result<(), String> {
-    clean_for_profiles(&[root.join(dir)], ids)
+    let profile_dir = profile::resolve_profile_dir(root, dir)?;
+    clean_for_profiles(&[profile_dir], ids)
 }
 
 fn chrome_running() -> bool {
@@ -167,13 +171,13 @@ pub struct CacheStatus {
 }
 
 #[tauri::command]
-pub fn cache_status(profile_dir: Option<String>) -> CacheStatus {
-    let root = chrome_root().unwrap_or_default();
+pub fn cache_status(profile_dir: Option<String>) -> Result<CacheStatus, String> {
+    let root = chrome_root()?;
     let chrome_found = root.is_dir();
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     let profile_count = profile::profiles(&root).len();
-    let categories = scan_selected(&root, &selected.dir);
-    CacheStatus {
+    let categories = scan_selected(&root, &selected.dir)?;
+    Ok(CacheStatus {
         chrome_found,
         profile_count,
         running: chrome_running(),
@@ -185,7 +189,7 @@ pub fn cache_status(profile_dir: Option<String>) -> CacheStatus {
             })
             .collect(),
         profile_name: selected.name,
-    }
+    })
 }
 
 #[tauri::command]
@@ -206,9 +210,9 @@ pub fn clean_cache(ids: Vec<String>, profile_dir: Option<String>) -> Result<Cach
     }
 
     let root = chrome_root()?;
-    let selected = profile::select(&root, profile_dir.as_deref());
+    let selected = profile::select_checked(&root, profile_dir.as_deref())?;
     clean_selected(&root, &selected.dir, &allowed)?;
-    Ok(cache_status(Some(selected.dir)))
+    cache_status(Some(selected.dir))
 }
 
 #[cfg(test)]
@@ -350,5 +354,49 @@ mod tests {
         .expect("clean");
         let after = scan_root(&root);
         eprintln!("after: profiles={} categories={:?}", after.0, after.1);
+    }
+}
+
+#[cfg(test)]
+mod stage1_regression_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "chromify-stage1-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("chrome");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("Default/Cache")).unwrap();
+        fs::create_dir_all(outside.join("Cache")).unwrap();
+        fs::write(root.join("Default/Cache/keep"), b"inside").unwrap();
+        fs::write(outside.join("Cache/keep"), b"outside").unwrap();
+        (base, root)
+    }
+
+    #[test]
+    fn traversal_cannot_clean_outside_the_chrome_root() {
+        let (base, root) = fixture("traversal");
+        let outside = base.join("outside/Cache/keep");
+        assert!(clean_selected(&root, "../outside", &["cache".to_string()]).is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"outside");
+        assert!(root.join("Default/Cache/keep").exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_profile_cannot_be_cleaned() {
+        use std::os::unix::fs::symlink;
+
+        let (base, root) = fixture("symlink");
+        let outside = base.join("outside/Cache/keep");
+        fs::remove_dir_all(root.join("Default")).unwrap();
+        symlink(base.join("outside"), root.join("Default")).unwrap();
+        assert!(clean_selected(&root, "Default", &["cache".to_string()]).is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"outside");
+        let _ = fs::remove_dir_all(base);
     }
 }

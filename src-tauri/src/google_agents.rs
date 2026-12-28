@@ -47,45 +47,72 @@ fn is_active(name: &str) -> bool {
     name.ends_with(".plist")
 }
 
-fn status_at(dir: &Path) -> GoogleAgentsStatus {
+fn empty_status() -> GoogleAgentsStatus {
+    GoogleAgentsStatus {
+        agents: Vec::new(),
+        active_count: 0,
+        disabled_count: 0,
+    }
+}
+
+fn status_at(dir: &Path) -> Result<GoogleAgentsStatus, String> {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty_status()),
+        Err(error) => return Err(format!("Could not read LaunchAgents folder {}: {error}", dir.display())),
+    };
     let mut agents = Vec::new();
-    if let Ok(read) = fs::read_dir(dir) {
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !managed_name(&name) || !entry.path().is_file() {
-                continue;
-            }
-            agents.push(GoogleAgent {
-                label: label_of(&name),
-                file_name: name.clone(),
-                active: is_active(&name),
-            });
+    for entry in read {
+        let entry = entry.map_err(|error| format!("Could not inspect a LaunchAgent: {error}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !managed_name(&name) {
+            continue;
         }
+        let metadata = fs::metadata(entry.path())
+            .map_err(|error| format!("Could not inspect LaunchAgent {name}: {error}"))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        agents.push(GoogleAgent {
+            label: label_of(&name),
+            file_name: name.clone(),
+            active: is_active(&name),
+        });
     }
     agents.sort_by(|a, b| a.file_name.cmp(&b.file_name));
 
     let active_count = agents.iter().filter(|agent| agent.active).count();
     let disabled_count = agents.len() - active_count;
-    GoogleAgentsStatus {
+    Ok(GoogleAgentsStatus {
         agents,
         active_count,
         disabled_count,
-    }
+    })
 }
 
 /// Renames active property lists to `.plist.disabled` (a reversible state) and
 /// unloads the matching launchd job. A missing job is not an error: only the
 /// file rename is required for the change to survive a reboot.
-fn disable_at(dir: &Path, bootout: &dyn Fn(&str)) -> Result<GoogleAgentsStatus, String> {
-    let status = status_at(dir);
+fn disable_at(
+    dir: &Path,
+    bootout: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<GoogleAgentsStatus, String> {
+    let status = status_at(dir)?;
     for agent in status.agents.iter().filter(|agent| agent.active) {
         let from = dir.join(&agent.file_name);
         let to = dir.join(format!("{}{DISABLED_SUFFIX}", agent.file_name));
         fs::rename(&from, &to)
             .map_err(|error| format!("Could not disable {}: {error}", agent.file_name))?;
-        bootout(&agent.label);
+        if let Err(error) = bootout(&agent.label) {
+            return match fs::rename(&to, &from) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(format!(
+                    "{error}; could not restore the LaunchAgent file after bootout failed: {rollback}"
+                )),
+            };
+        }
     }
-    Ok(status_at(dir))
+    status_at(dir)
 }
 
 /// Restores `.plist.disabled` files and loads them again. If launchd refuses a
@@ -94,7 +121,7 @@ fn enable_at(
     dir: &Path,
     bootstrap: &dyn Fn(&str, &Path) -> Result<(), String>,
 ) -> Result<GoogleAgentsStatus, String> {
-    let status = status_at(dir);
+    let status = status_at(dir)?;
     for agent in status.agents.iter().filter(|agent| !agent.active) {
         let from = dir.join(&agent.file_name);
         let file_name = agent
@@ -105,40 +132,78 @@ fn enable_at(
         fs::rename(&from, &to)
             .map_err(|error| format!("Could not re-enable {}: {error}", agent.file_name))?;
         if let Err(error) = bootstrap(&agent.label, &to) {
-            let _ = fs::rename(&to, &from);
-            return Err(error);
+            return match fs::rename(&to, &from) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(format!(
+                    "{error}; could not restore the disabled LaunchAgent file: {rollback}"
+                )),
+            };
         }
     }
-    Ok(status_at(dir))
+    status_at(dir)
 }
 
-fn uid() -> String {
-    Command::new("/usr/bin/id")
+fn uid() -> Result<String, String> {
+    let output = Command::new("/usr/bin/id")
         .arg("-u")
         .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "501".to_string())
+        .map_err(|error| format!("Could not determine the macOS user id: {error}"))?;
+    if !output.status.success() {
+        return Err("Could not determine the macOS user id: id failed.".to_string());
+    }
+    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if uid.is_empty() {
+        Err("Could not determine the macOS user id: id returned an empty value.".to_string())
+    } else {
+        Ok(uid)
+    }
 }
 
-fn bootout(label: &str) {
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("gui/{}/{label}", uid())])
-        .status();
+fn missing_launchd_job(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("could not find specified service")
+        || detail.contains("no such process")
+        || detail.contains("no such file or directory")
+        || detail.contains("not found")
+}
+
+fn bootout(label: &str) -> Result<(), String> {
+    let output = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{}/{label}", uid()?)])
+        .output()
+        .map_err(|error| format!("Could not unload Google background agent “{label}”: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if missing_launchd_job(&detail) {
+        // Disabling a plist is still useful when launchd never loaded it.
+        return Ok(());
+    }
+    Err(format!(
+        "launchd refused to unload Google background agent “{label}” (status {}): {}",
+        output.status,
+        detail.trim()
+    ))
 }
 
 fn bootstrap(label: &str, path: &Path) -> Result<(), String> {
-    let status = Command::new("/bin/launchctl")
-        .args(["bootstrap", &format!("gui/{}", uid())])
+    let output = Command::new("/bin/launchctl")
+        .args(["bootstrap", &format!("gui/{}", uid()?)])
         .arg(path)
-        .status()
+        .output()
         .map_err(|error| format!("Could not load Google background agent “{label}”: {error}"))?;
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
         Err(format!(
-            "launchd refused to load Google background agent “{label}”."
+            "launchd refused to load Google background agent “{label}” (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
 }
@@ -158,14 +223,8 @@ pub fn reset() -> Result<GoogleAgentsStatus, String> {
 }
 
 #[tauri::command]
-pub fn google_agents_status() -> GoogleAgentsStatus {
-    agents_dir()
-        .map(|dir| status_at(&dir))
-        .unwrap_or(GoogleAgentsStatus {
-            agents: Vec::new(),
-            active_count: 0,
-            disabled_count: 0,
-        })
+pub fn google_agents_status() -> Result<GoogleAgentsStatus, String> {
+    status_at(&agents_dir()?)
 }
 
 #[tauri::command]
@@ -201,7 +260,7 @@ mod tests {
         touch(&dir, "com.chromify.sync-check.plist");
         touch(&dir, "com.apple.other.plist");
 
-        let status = status_at(&dir);
+        let status = status_at(&dir).unwrap();
         assert_eq!(status.agents.len(), 3);
         assert_eq!(status.active_count, 2);
         assert_eq!(status.disabled_count, 1);
@@ -222,8 +281,14 @@ mod tests {
         touch(&dir, "com.chromify.sync-check.plist");
 
         let unloaded = RefCell::new(Vec::new());
-        let status = disable_at(&dir, &|label| unloaded.borrow_mut().push(label.to_string()))
-            .expect("disable");
+        let status = disable_at(
+            &dir,
+            &|label| {
+                unloaded.borrow_mut().push(label.to_string());
+                Ok(())
+            },
+        )
+        .expect("disable");
 
         assert_eq!(status.active_count, 0);
         assert_eq!(status.disabled_count, 2);
@@ -241,6 +306,20 @@ mod tests {
         // Unrelated agents and Chromify's own agent are untouched.
         assert!(dir.join("com.chromify.sync-check.plist").is_file());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_bootout_restores_the_active_plist() {
+        let dir = fixture("bootout-failure");
+        touch(&dir, "com.google.keystone.agent.plist");
+
+        let result = disable_at(&dir, &|_| Err("launchctl failed".to_string()));
+        assert!(result.is_err());
+        assert!(dir.join("com.google.keystone.agent.plist").is_file());
+        assert!(!dir
+            .join("com.google.keystone.agent.plist.disabled")
+            .exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

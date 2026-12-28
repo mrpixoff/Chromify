@@ -244,6 +244,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isChromeRunningError(message: string): boolean {
+  return (
+    message.includes("Close Google Chrome first") ||
+    message.includes("Chrome is running")
+  );
+}
+
+function showBangsError(error: unknown, fallbackKey: TranslationKey): void {
+  const message = errorMessage(error);
+  if (isChromeRunningError(message)) {
+    showToast(t("bangs.chromeRunning"), "info");
+    return;
+  }
+  showToast(interpolate(t(fallbackKey), { error: message }), "error");
+}
+
 function timeLabel(date: Date): string {
   return date.toLocaleTimeString(language === "ru" ? "ru-RU" : "en-US", {
     hour: "2-digit",
@@ -1072,7 +1088,9 @@ function renderBangs(): void {
   if (bangsError) {
     const empty = document.createElement("p");
     empty.className = "bang-empty";
-    empty.textContent = t("bangs.unavailable");
+    empty.textContent = isChromeRunningError(bangsError)
+      ? t("bangs.chromeRunning")
+      : t("bangs.unavailable");
     list.append(empty);
   } else if (visible.length === 0) {
     const empty = document.createElement("p");
@@ -1232,7 +1250,9 @@ function renderBangs(): void {
   const note = document.querySelector<HTMLElement>("#bangs-note");
   if (note) {
     note.textContent = bangsError
-      ? interpolate(t("bangs.readError"), { error: bangsError })
+      ? isChromeRunningError(bangsError)
+        ? t("bangs.chromeRunning")
+        : interpolate(t("bangs.readError"), { error: bangsError })
       : running
         ? t("bangs.running")
         : t("bangs.ready");
@@ -1383,7 +1403,12 @@ async function handleRestoreBackup(): Promise<void> {
     await Promise.all([loadBangs(true), loadPermissions(), loadBackup()]);
     await refreshChrome();
   } catch (error) {
-    showToast(interpolate(t("backup.error"), { error: errorMessage(error) }), "error");
+    const message = errorMessage(error);
+    if (isChromeRunningError(message)) {
+      showToast(t("backup.chromeRunning"), "info");
+    } else {
+      showToast(interpolate(t("backup.error"), { error: message }), "error");
+    }
     await loadBackup();
   } finally {
     backupBusy = false;
@@ -1520,7 +1545,9 @@ async function loadBangs(syncSelection = false): Promise<void> {
     // Never show a failed read as “0 keywords”: surface the real error.
     bangs = null;
     bangsError = errorMessage(error);
-    showToast(interpolate(t("bangs.error"), { error: bangsError }), "error");
+    if (!isChromeRunningError(bangsError)) {
+      showToast(interpolate(t("bangs.error"), { error: bangsError }), "error");
+    }
   }
   renderBangs();
 }
@@ -1533,7 +1560,7 @@ async function handleApplyBangs(): Promise<void> {
     bangs = await applyBangs([...selectedBangs], profileDir());
     showToast(t("bangs.applied"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.error");
   } finally {
     bangsBusy = false;
     renderBangs();
@@ -1549,7 +1576,7 @@ async function handleResetBangs(): Promise<void> {
     selectedBangs.clear();
     showToast(t("bangs.removed"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.error"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.error");
   } finally {
     bangsBusy = false;
     renderBangs();
@@ -1567,7 +1594,7 @@ async function handleRestoreMissing(): Promise<void> {
     showToast(interpolate(t("bangs.restored"), { count: String(restored) }), "success");
     await refreshChrome();
   } catch (error) {
-    showToast(interpolate(t("bangs.restoreError"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.restoreError");
   } finally {
     restoreBusy = false;
     renderBangs();
@@ -1610,7 +1637,7 @@ async function handleAddBang(): Promise<void> {
     url.value = "";
     showToast(t("bangs.added"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.addError"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.addError");
   } finally {
     bangsBusy = false;
     renderBangs();
@@ -1693,7 +1720,7 @@ async function handleExportBangs(): Promise<void> {
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
     showToast(t("bangs.exported"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.exportError"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.exportError");
   } finally {
     bangsBusy = false;
     renderBangs();
@@ -1709,7 +1736,7 @@ async function handleImportBangs(file: File): Promise<void> {
     selectedBangs = new Set(bangs.bangs.filter((bang) => bang.selected).map((bang) => bang.id));
     showToast(t("bangs.imported"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.importError"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.importError");
   } finally {
     bangsBusy = false;
     renderBangs();
@@ -1731,7 +1758,7 @@ async function handleSaveBang(id: string): Promise<void> {
     editingBangId = null;
     showToast(t("bangs.edited"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.editError"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.editError");
   } finally {
     bangsBusy = false;
     renderBangs();
@@ -1748,7 +1775,7 @@ async function handleDeleteBang(id: string): Promise<void> {
     if (editingBangId === id) editingBangId = null;
     showToast(t("bangs.deleted"), "success");
   } catch (error) {
-    showToast(interpolate(t("bangs.deleteError"), { error: errorMessage(error) }), "error");
+    showBangsError(error, "bangs.deleteError");
   } finally {
     bangsBusy = false;
     renderBangs();
