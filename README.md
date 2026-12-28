@@ -1,6 +1,22 @@
-# Chromify
+<div align="center">
 
-**English** · [Русский](#chromify-по-русски)
+<a href="#english"><b>English</b></a> · <a href="#russian"><b>Русский</b></a>
+
+</div>
+
+---
+
+<a id="english"></a>
+
+## English
+
+<p align="center">
+  <img src="docs/banners/chromify-hero.svg" alt="Chromify — native Google Chrome tweaker for macOS" width="100%" />
+</p>
+
+<p align="center">
+  <code>v0.2.1</code> · macOS 12+ (Apple Silicon) · MIT · <a href="https://github.com/mrpixoff/Chromify/releases">Releases</a>
+</p>
 
 **A lightweight native macOS tweaker for Google Chrome to strip away AI clutter and make the browser behave the way you want.**
 Chromify gathers the settings worth changing into one compact window: four Chrome resource modes (including Apple Silicon core hints and 10-minute tab sleep), privacy and battery policies, Google background-agent control, a site-permission audit, a one-off clean window, profile selection, a visual editor for `!bangs` with JSON export/import, cache cleanup and a Dock icon of your choice — all with zero background RAM when closed.
@@ -9,20 +25,14 @@ Chromify gathers the settings worth changing into one compact window: four Chrom
 ![Tauri 2 / Rust](https://img.shields.io/badge/Tauri%202-Rust-24C8DB?style=flat-square)
 ![MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)
 
-<img src="docs/screenshots/v0.2.0-en.png" width="420" alt="Chromify 0.2.0 in English" />
+### What is new in 0.2.1
 
-## What is new in 0.2.0
+- **Strict Chrome profile isolation.** Bangs, permissions, cache cleanup, the background sync check, backups and restore now follow the selected profile consistently. Invalid, escaping or symlinked profile paths are rejected before any file is touched.
+- **Safe backups and restore with rollback.** Backups are validated before use, restores stage both files before committing, keep a safety copy of the current state, and roll back if `Web Data` cannot be replaced. Missing databases and corrupt files are reported explicitly.
+- **Clear message when Chrome is running.** Search-engine updates and backup actions check whether Chrome is running before opening `Web Data` or creating a backup, and show a simple localized message instead of raw SQLite details.
+- **State protected from races.** Concurrent config writes are serialized, snapshot state is stored per Chrome profile, and every command reports real errors instead of silently continuing with a partial result.
 
-- **Four resource modes — Off · Auto · Eco · Max.** A native segmented control switches Chrome between default behaviour, adaptive Memory Saver, maximum RAM/battery savings, and full speed. Eco puts inactive tabs to sleep after 10 minutes, keeps Energy Saver on, turns page preloading off and hints running `Google Chrome Helper (Renderer)` processes onto Apple Silicon **Efficiency (E) cores** with `taskpolicy -b`. Max keeps tabs in memory, disables wake-up throttling and moves renderers back to **Performance (P) cores** with `taskpolicy -B`. Off removes every resource policy. No `sudo`, no `SIGKILL`.
-- **More privacy switches.** Block WebRTC IP leaks (`WebRtcIPHandling`), block notification prompts and block geolocation prompts — each an independent policy with its own `?` explanation.
-- **Google background agents.** Shows how many Google updater LaunchAgents are active or disabled and turns them off reversibly (`.plist` → `.plist.disabled`, unloaded from `launchd`). **Reset All** brings them back.
-- **Site permission audit.** Lists sites you allowed to use notifications, location, microphone or camera as compact tags, lets you revoke one site with `×`, and clears all grants in one click. Works while Chrome is closed and keeps a `Preferences.bak` backup.
-- **Backups & restore.** Chromify keeps a per-profile backup of `Preferences` and `Web Data` in `~/.config/chromify/backups/<profile>/` before the first change. The **Restore from backup** button puts them back while Chrome is closed and saves a safety copy of the current state first.
-- **One-off window.** Opens an isolated Chrome window with a throwaway profile in `/tmp`; the folder deletes itself when that window closes. Your main tabs and profile are untouched.
-- **Profile picker.** When there is more than one Chrome profile, choose which one Chromify reads and writes; cache, `!bangs` and permissions follow the selection.
-- **Better `!bangs`.** Edit any keyword inline (change the key, name or URL — for example `!ya` → `!y`), delete custom entries, and export/import the whole list as JSON.
-
-## What it does
+### What it does
 
 - **Chrome policies.** Seventeen independent switches for interface, privacy and AI. Everything starts off, so a fresh install changes nothing. AI features are controlled one by one; Chromify never sets the blanket `GenAiDefaultSettings` policy.
 - **Resource modes.** A separate four-position switch for memory, battery and core scheduling: policies are written to `com.google.Chrome`, the selected mode is saved in `~/.config/chromify/profile-state.json`, and running renderer processes get a scheduler hint immediately.
@@ -34,7 +44,13 @@ Chromify gathers the settings worth changing into one compact window: four Chrom
 
 Every setting has an English and Russian `?` tooltip. The interface follows the macOS locale and switches between EN and RU instantly.
 
-## Install
+### Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/v0.2.0-en.png" width="520" alt="Chromify in English: resource modes, Chrome icon and policy switches" />
+</p>
+
+### Install
 
 1. Download `Chromify-macOS-AppleSilicon.dmg` from the [latest release](https://github.com/mrpixoff/Chromify/releases/latest), open it and drag **Chromify** to **Applications**.
 2. Remove the quarantine flag from the ad-hoc build:
@@ -47,7 +63,7 @@ Every setting has an English and Russian `?` tooltip. The interface follows the 
 
 Chromify is not notarized. The build is signed ad hoc (`codesign -s -`), so Gatekeeper will not treat it like a Mac App Store app.
 
-## Limitations
+### Limitations
 
 - **Apple Silicon only.** The published DMG is an `arm64` build; there is no Intel or universal binary.
 - **Resource modes need a restart for policies.** Scheduler hints (`taskpolicy`) apply immediately to running renderer processes, but Chrome reads `com.google.Chrome` policies on launch. Off and Max move renderers to P-cores, Eco to E-cores. **Reset All** returns the mode to Off.
@@ -62,7 +78,7 @@ Chromify is not notarized. The build is signed ad hoc (`codesign -s -`), so Gate
 - **Chrome versions vary.** The policy set is tested against Chrome 159. Google can add, rename or drop policies in other versions.
 - **No network.** Chromify makes no network requests and has no analytics or telemetry.
 
-## Build from source
+### Build from source
 
 Requirements: macOS 12+, Node.js 20+, stable Rust, Xcode Command Line Tools and Google Chrome in `/Applications`.
 
@@ -86,13 +102,13 @@ Some ignored Rust tests run against copies of a real profile. Useful variables:
 | `CHROMIFY_LIVE_ROOT` | Profile copy used by the live cache test |
 | `CHROMIFY_NO_ADMIN` | Skips the administrator prompt in icon tests |
 
-## Rollback
+### Rollback
 
 Use **Reset All** in Chromify. It removes every policy key Chromify added, returns the resource mode to Off, deletes only its own keyword rows, reloads disabled Google agents, unloads and removes the LaunchAgent, and restores the native Chrome icon.
 
 Before the first policy change Chromify saves a backup to `~/.config/chromify/backup.plist`; before editing keywords, permissions or the icon it keeps per-profile `Web Data.bak`, `Preferences.bak` in `~/.config/chromify/backups/<profile>/` and icon backups. To remove the app completely, run Reset All, quit Chromify, delete `/Applications/Chromify.app` and optionally delete `~/.config/chromify`.
 
-## Project layout
+### Project layout
 
 ```
 src/                          TypeScript frontend and EN/RU dictionaries
@@ -112,33 +128,35 @@ docs/PROGRESS.md              engineering log
 
 Chromify is an independent local tool and is not affiliated with Google.
 
-## License
+### License
 
 MIT. See [LICENSE](LICENSE).
 
 ---
 
-# Chromify (по-русски)
+<a id="russian"></a>
 
-[English](#chromify) · **Русский**
+## Русский
+
+<p align="center">
+  <img src="docs/banners/chromify-hero.svg" alt="Chromify — нативный твикер Google Chrome для macOS" width="100%" />
+</p>
+
+<p align="center">
+  <code>v0.2.1</code> · macOS 12+ (Apple Silicon) · MIT · <a href="https://github.com/mrpixoff/Chromify/releases">Релизы</a>
+</p>
 
 **Лёгкий нативный твикер для Google Chrome на macOS, с помощью которого можно убрать лишний ИИ-слоп и настроить браузер под себя.**
 Chromify собирает полезные настройки в одном компактном окне: четыре режима ресурсов Chrome (включая подсказки планировщику ядер Apple Silicon и усыпление вкладок через 10 минут), политики приватности и батареи, управление фоновыми агентами Google, аудит разрешений сайтов, одноразовое чистое окно, выбор профиля, визуальный редактор `!бэнгов` с экспортом/импортом JSON, очистку кэша и свою иконку в Dock — и при этом не занимает память в фоне после закрытия.
 
-<img src="docs/screenshots/v0.2.0-ru.png" width="420" alt="Chromify 0.2.0 на русском" />
+### Что нового в 0.2.1
 
-## Что нового в 0.2.0
+- **Строгая изоляция профилей Chrome.** Бэнги, разрешения, очистка кэша, фоновая проверка, бэкапы и восстановление теперь последовательно работают с выбранным профилем. Некорректные, выходящие за пределы папки и симлинковые пути профиля отклоняются до любых изменений файлов.
+- **Безопасные бэкапы и восстановление с откатом.** Бэкапы проверяются до использования, восстановление сначала подготавливает оба файла, сохраняет страховочную копию текущего состояния и откатывает изменения, если `Web Data` не удалось заменить. Отсутствующая база и повреждённые файлы возвращают явную ошибку.
+- **Понятное сообщение при открытом Chrome.** Обновление поисковиков и работа с бэкапами проверяют, запущен ли Chrome, до открытия `Web Data` и создания бэкапа, и показывают простое локализованное сообщение вместо технических деталей SQLite.
+- **Защита состояния от гонок.** Одновременные записи конфигурации сериализуются, снимки состояния хранятся отдельно для каждого профиля Chrome, а команды сообщают реальные ошибки вместо частичного «успеха».
 
-- **Четыре режима ресурсов — Выкл · Авто · Эко · Макс.** Нативный segmented control переключает Chrome между поведением по умолчанию, адаптивным Memory Saver, максимальной экономией памяти и батареи и полной скоростью. «Эко» усыпляет неактивные вкладки через 10 минут, держит Energy Saver включённым, отключает фоновую предзагрузку страниц и переводит запущенные процессы `Google Chrome Helper (Renderer)` на энергоэффективные **E-ядра Apple Silicon** через `taskpolicy -b`. «Макс» держит вкладки в памяти, отключает троттлинг пробуждений и возвращает рендеры на производительные **P-ядра** через `taskpolicy -B`. «Выкл» удаляет все ресурсные политики. Без `sudo` и без `SIGKILL`.
-- **Больше приватности.** Защита от утечки IP через WebRTC (`WebRtcIPHandling`), запрет запросов уведомлений и запрет запросов геолокации — независимые политики, у каждой своя подсказка `?`.
-- **Фоновые агенты Google.** Показывает, сколько LaunchAgent-агентов обновления Google активно или отключено, и обратимо выключает их (`.plist` → `.plist.disabled`, выгрузка из `launchd`). **«Сбросить всё»** возвращает их обратно.
-- **Аудит разрешений сайтов.** Показывает сайты, которым разрешены уведомления, геолокация, микрофон или камера, компактными тегами. Разрешение одного сайта отзывается крестиком `×`, все выданные разрешения снимаются одной кнопкой. Работает при закрытом Chrome и хранит резервную копию `Preferences.bak`.
-- **Бэкапы и восстановление.** Перед первым изменением Chromify сохраняет отдельный бэкап `Preferences` и `Web Data` для каждого профиля в `~/.config/chromify/backups/<профиль>/`. Кнопка **«Восстановить из бэкапа»** возвращает их при закрытом Chrome и сначала сохраняет страховочную копию текущего состояния.
-- **Одноразовое чистое окно.** Открывает отдельное окно Chrome с временным профилем в `/tmp`; папка удаляется сама, когда окно закрывается. Ваши вкладки и основной профиль не затрагиваются.
-- **Выбор профиля.** Если в Chrome больше одного профиля, можно выбрать, какой из них читает и изменяет Chromify; кэш, `!бэнги` и разрешения следуют за выбором.
-- **Удобные `!бэнги`.** Любой ключ редактируется прямо в списке (ключ, название, URL — например, `!ya` → `!y`), свои записи можно удалять, а весь список — экспортировать и импортировать в JSON.
-
-## Что умеет
+### Что умеет
 
 - **Политики Chrome.** Семнадцать независимых переключателей для интерфейса, приватности и ИИ. По умолчанию всё выключено, поэтому свежая установка ничего не меняет. Функции ИИ отключаются по одной; общий `GenAiDefaultSettings` Chromify не выставляет.
 - **Режимы ресурсов.** Отдельный переключатель на четыре положения для памяти, батареи и планировщика ядер: политики пишутся в `com.google.Chrome`, выбранный режим сохраняется в `~/.config/chromify/profile-state.json`, а запущенные рендер-процессы сразу получают подсказку планировщику.
@@ -150,7 +168,13 @@ Chromify собирает полезные настройки в одном ко
 
 У каждой настройки есть подсказка `?` на английском и русском. Язык интерфейса следует локали macOS и переключается между EN и RU мгновенно.
 
-## Установка
+### Скриншоты
+
+<p align="center">
+  <img src="docs/screenshots/v0.2.0-ru.png" width="520" alt="Интерфейс Chromify на русском: режимы ресурсов, иконка Chrome и переключатели политик" />
+</p>
+
+### Установка
 
 1. Скачайте `Chromify-macOS-AppleSilicon.dmg` из [последнего релиза](https://github.com/mrpixoff/Chromify/releases/latest), откройте его и перетащите **Chromify** в **Applications**.
 2. Снимите карантин с ad-hoc сборки:
@@ -163,7 +187,7 @@ Chromify собирает полезные настройки в одном ко
 
 Приложение не нотаризовано. Сборка подписана ad hoc (`codesign -s -`), поэтому Gatekeeper не считает её приложением из Mac App Store.
 
-## Ограничения
+### Ограничения
 
 - **Только Apple Silicon.** Опубликованный DMG — сборка `arm64`; Intel и universal-бинарника нет.
 - **Политикам ресурсов нужен перезапуск.** Подсказки планировщику (`taskpolicy`) применяются к запущенным рендерам сразу, но политики из `com.google.Chrome` Chrome читает при запуске. «Выкл» и «Макс» переводят рендеры на P-ядра, «Эко» — на E-ядра. **«Сбросить всё»** возвращает режим в «Выкл».
@@ -178,7 +202,7 @@ Chromify собирает полезные настройки в одном ко
 - **Версии Chrome различаются.** Набор политик проверен на Chrome 159. Google может добавлять, переименовывать и убирать политики в других версиях.
 - **Без сети.** Chromify не делает сетевых запросов, не собирает аналитику и телеметрию.
 
-## Сборка из исходников
+### Сборка из исходников
 
 Нужны macOS 12+, Node.js 20+, стабильный Rust, Xcode Command Line Tools и Google Chrome в `/Applications`.
 
@@ -202,13 +226,13 @@ npx tauri build
 | `CHROMIFY_LIVE_ROOT` | Копия профиля для живого теста кэша |
 | `CHROMIFY_NO_ADMIN` | Пропускает запрос прав администратора в тестах иконки |
 
-## Откат
+### Откат
 
 Нажмите **«Сбросить всё»** в Chromify. Приложение удалит все добавленные им ключи политик, вернёт режим ресурсов в «Выкл», удалит только свои строки поисковых ключей, снова включит отключённых агентов Google, выгрузит и удалит LaunchAgent и вернёт родную иконку Chrome.
 
 Перед первым изменением политик Chromify сохраняет резервную копию в `~/.config/chromify/backup.plist`; перед правкой ключей, разрешений и иконки — `Web Data.bak`, `Preferences.bak` для каждого профиля в `~/.config/chromify/backups/<профиль>/` и копии иконки. Чтобы удалить приложение полностью, нажмите «Сбросить всё», закройте Chromify, удалите `/Applications/Chromify.app` и при желании `~/.config/chromify`.
 
-## Структура проекта
+### Структура проекта
 
 ```
 src/                          фронтенд на TypeScript и словари EN/RU
@@ -228,6 +252,6 @@ docs/PROGRESS.md              журнал разработки
 
 Chromify — независимая локальная утилита, не связанная с Google.
 
-## Лицензия
+### Лицензия
 
 MIT. См. [LICENSE](LICENSE).
