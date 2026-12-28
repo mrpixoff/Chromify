@@ -529,6 +529,7 @@ mod tests {
 
     #[test]
     fn backup_is_created_once_per_profile_and_keeps_the_original_file() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = fixture("backup");
         let path = prefs(&root);
         write_preferences(&path);

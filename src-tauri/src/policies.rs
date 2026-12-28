@@ -628,9 +628,9 @@ mod tests {
 
     #[test]
     fn policy_export_and_plist_reads_fail_closed() {
-        let refused = export_domain_bytes_using(Command::new("/bin/false")).unwrap_err();
+        let refused = export_domain_bytes_using(Command::new("/usr/bin/false")).unwrap_err();
         assert!(refused.contains("refused to export"), "{refused}");
-        let empty = export_domain_bytes_using(Command::new("/bin/true")).unwrap_err();
+        let empty = export_domain_bytes_using(Command::new("/usr/bin/true")).unwrap_err();
         assert!(empty.contains("empty"), "{empty}");
 
         let invalid = export_domain_bytes_using(Command::new("/bin/echo")).unwrap();

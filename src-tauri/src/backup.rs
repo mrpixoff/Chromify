@@ -138,6 +138,7 @@ pub fn ensure_preferences_backup(
     selected: &ActiveProfile,
     source: &Path,
 ) -> Result<PathBuf, String> {
+    chrome::ensure_chrome_closed()?;
     let dir = ensure_dir(config, selected)?;
     let backup = dir.join(PREFERENCES_BACKUP);
     if backup.is_file() {
@@ -216,6 +217,7 @@ fn is_damaged_web_data_error(error: &str) -> bool {
 /// place. Unlike copying the file bytes this is consistent even while Chrome
 /// has the database open in WAL mode.
 pub fn sqlite_backup(source: &Path, dest: &Path) -> Result<(), String> {
+    chrome::ensure_chrome_closed()?;
     if !source.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
@@ -275,6 +277,7 @@ pub fn ensure_web_data_backup(
     selected: &ActiveProfile,
     source: &Path,
 ) -> Result<PathBuf, String> {
+    chrome::ensure_chrome_closed()?;
     let dir = ensure_dir(config, selected)?;
     let backup = dir.join(WEB_DATA_BACKUP);
     if backup.is_file() {
@@ -295,6 +298,7 @@ pub fn ensure_web_data_backup(
 
 /// Creates a consistent, validated snapshot of `source` in a temporary folder.
 pub fn snapshot_web_data(source: &Path) -> Result<Snapshot, String> {
+    chrome::ensure_chrome_closed()?;
     if !source.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
@@ -679,6 +683,7 @@ pub fn backup_status(profile_dir: Option<String>) -> Result<BackupStatus, String
 
 #[tauri::command]
 pub fn restore_from_backup(profile_dir: Option<String>) -> Result<RestoreOutcome, String> {
+    chrome::ensure_chrome_closed()?;
     let root = chrome_root()?;
     let config = state::config_dir()?;
     let selected = profile::select_checked(&root, profile_dir.as_deref())?;
@@ -727,6 +732,7 @@ mod tests {
 
     #[test]
     fn two_profiles_get_independent_backup_folders_and_metadata() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("two-profiles");
         profile_fixture(&base, &root, "Default", "Main", "!default");
         profile_fixture(&base, &root, "Profile 1", "Work", "!work");
@@ -787,7 +793,44 @@ mod tests {
     }
 
     #[test]
+    fn running_chrome_returns_a_friendly_message_before_backing_up_or_restoring() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
+        let (base, root, config) = fixture("running-message");
+        profile_fixture(&base, &root, "Default", "Main", "!live");
+        let selected = select("Default", "Main");
+        crate::chrome::set_chrome_running_override(Some(Ok(true)));
+
+        let pref = ensure_preferences_backup(
+            &config,
+            &selected,
+            &root.join("Default/Preferences"),
+        )
+        .unwrap_err();
+        let web = ensure_web_data_backup(
+            &config,
+            &selected,
+            &root.join("Default/Web Data"),
+        )
+        .unwrap_err();
+        let snapshot = match snapshot_web_data(&root.join("Default/Web Data")) {
+            Ok(_) => panic!("snapshot must not be created while Chrome is running"),
+            Err(error) => error,
+        };
+        let restore = restore_at(&root, &config, &selected).unwrap_err();
+        crate::chrome::set_chrome_running_override(None);
+
+        let expected = crate::chrome::CHROME_RUNNING_UPDATE_MESSAGE;
+        assert_eq!(pref, expected);
+        assert_eq!(web, expected);
+        assert_eq!(snapshot, expected);
+        assert_eq!(restore, expected);
+        assert!(!config.join("backups").exists(), "no backup may be created");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn backup_keeps_first_snapshot_and_rejects_broken_source() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("first");
         profile_fixture(&base, &root, "Default", "Main", "!first");
         let selected = select("Default", "Main");
@@ -821,6 +864,7 @@ mod tests {
 
     #[test]
     fn restore_replaces_live_files_and_keeps_a_safety_backup() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("restore");
         profile_fixture(&base, &root, "Default", "Main", "!original");
         let selected = select("Default", "Main");
@@ -865,6 +909,7 @@ mod tests {
 
     #[test]
     fn restore_rejects_missing_or_corrupt_backups_without_touching_live_files() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("restore-bad");
         profile_fixture(&base, &root, "Default", "Main", "!live");
         let selected = select("Default", "Main");
@@ -883,6 +928,7 @@ mod tests {
 
     #[test]
     fn snapshot_is_consistent_and_is_removed_on_drop() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, _config) = fixture("snapshot");
         profile_fixture(&base, &root, "Default", "Main", "!snap");
         let source = root.join("Default").join("Web Data");
@@ -949,6 +995,7 @@ mod stage1_regression_tests {
 
     #[test]
     fn corrupt_live_web_data_is_preserved_as_raw_safety_bytes() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("corrupt-live");
         let selected = selected();
         make_backups(&root, &config, &selected);
@@ -971,6 +1018,7 @@ mod stage1_regression_tests {
 
     #[test]
     fn web_data_commit_failure_rolls_back_preferences() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("rollback");
         let selected = selected();
         make_backups(&root, &config, &selected);
@@ -996,6 +1044,7 @@ mod stage1_regression_tests {
 
     #[test]
     fn invalid_web_backup_is_rejected_before_preferences_are_written() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("invalid-web-backup");
         let selected = selected();
         make_backups(&root, &config, &selected);

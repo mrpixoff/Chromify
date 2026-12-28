@@ -297,6 +297,9 @@ fn read_keywords(db: &Path) -> Result<Vec<KeywordRow>, String> {
 /// never locks or observes Chrome's live writes. A missing, locked or corrupt
 /// database becomes an explicit error instead of an empty keyword list.
 fn read_keywords_copy(db: &Path) -> Result<Vec<KeywordRow>, String> {
+    // Check the browser state before touching Web Data or creating a backup
+    // snapshot, so a locked database never leaks a raw SQLite error.
+    crate::chrome::ensure_chrome_closed()?;
     if !db.is_file() {
         return Err("Chrome's Web Data database was not found.".to_string());
     }
@@ -309,6 +312,7 @@ fn missing_at_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<Vec<SnapshotBang>, String> {
+    crate::chrome::ensure_chrome_closed()?;
     let bangs = state::load_bangs(config, &selected.dir)?;
     if bangs.is_empty() {
         return Ok(Vec::new());
@@ -486,6 +490,7 @@ fn ensure_backup_for(
     config: &Path,
     selected: &profile::ActiveProfile,
 ) -> Result<(), String> {
+    crate::chrome::ensure_chrome_closed()?;
     let source = web_data_path_for(root, selected)?;
     backup::ensure_web_data_backup(config, selected, &source)?;
     Ok(())
@@ -1460,6 +1465,7 @@ mod tests {
 
     #[test]
     fn apply_inserts_selected_and_keeps_existing_rows() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("apply");
         let before = keywords(&root);
 
@@ -1478,6 +1484,7 @@ mod tests {
 
     #[test]
     fn inserted_rows_match_the_chrome_158_schema() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("schema");
         apply_at(&root, &config, &["yt".to_string()]).unwrap();
 
@@ -1511,6 +1518,7 @@ mod tests {
 
     #[test]
     fn reapply_updates_without_duplicating() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("reapply");
         apply_at(&root, &config, &["yt".to_string()]).unwrap();
         let count_after_first = keywords(&root).iter().filter(|k| *k == "!yt").count();
@@ -1522,6 +1530,7 @@ mod tests {
 
     #[test]
     fn unselecting_removes_only_chromify_rows() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("unselect");
         apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
         let status = apply_at(&root, &config, &["yt".to_string()]).unwrap();
@@ -1534,6 +1543,7 @@ mod tests {
 
     #[test]
     fn reset_deletes_only_managed_rows() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("reset");
         apply_at(&root, &config, &["yt".to_string()]).unwrap();
         // A user-made keyword that looks like ours must survive reset.
@@ -1553,6 +1563,7 @@ mod tests {
 
     #[test]
     fn custom_bang_is_listed_and_can_be_applied() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("custom");
         save_custom(
             &config,
@@ -1582,6 +1593,7 @@ mod tests {
 
     #[test]
     fn builtin_bang_can_be_rekeyed_and_renamed_without_losing_defaults() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("edit-builtin");
         let selected = profile::try_active_profile(&root).unwrap();
 
@@ -1623,6 +1635,7 @@ mod tests {
 
     #[test]
     fn editing_rejects_a_duplicate_keyword_and_invalid_fields() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("edit-conflict");
         let selected = profile::try_active_profile(&root).unwrap();
 
@@ -1673,6 +1686,7 @@ mod tests {
 
     #[test]
     fn custom_bang_can_be_edited_and_deleted_with_snapshot_updates() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("custom-edit");
         let selected = profile::try_active_profile(&root).unwrap();
         save_custom(
@@ -1721,6 +1735,7 @@ mod tests {
 
     #[test]
     fn export_contains_selected_and_custom_bangs_and_round_trips() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("export");
         let selected = profile::try_active_profile(&root).unwrap();
         save_custom(
@@ -1777,6 +1792,7 @@ mod tests {
 
     #[test]
     fn import_validates_format_version_urls_and_duplicates() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("import-validation");
         let selected = profile::try_active_profile(&root).unwrap();
         let wrap = |bangs: serde_json::Value| {
@@ -1857,6 +1873,7 @@ mod tests {
 
     #[test]
     fn selected_profile_receives_bangs_instead_of_the_active_one() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("profile-select");
         fs::create_dir_all(root.join("Profile 1")).unwrap();
         let profile_db = web_data_path_for(
@@ -1901,6 +1918,7 @@ mod tests {
 
     #[test]
     fn unreadable_or_missing_web_data_returns_an_explicit_error() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("unreadable");
         let db = web_data_path(&root);
         state::update_bangs(
@@ -1932,6 +1950,7 @@ mod tests {
 
     #[test]
     fn status_marks_pre_existing_user_keywords_as_selected() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("preexisting");
         run_sql(
             &web_data_path(&root),
@@ -1945,6 +1964,7 @@ mod tests {
 
     #[test]
     fn missing_bangs_are_detected_and_restored_on_a_copy() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("restore");
         apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
 
@@ -1973,6 +1993,7 @@ mod tests {
 
     #[test]
     fn restore_is_cancelled_when_chrome_does_not_quit() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("restore-timeout");
         apply_at(&root, &config, &["yt".to_string()]).unwrap();
         run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!yt';").unwrap();
@@ -1993,6 +2014,7 @@ mod tests {
 
     #[test]
     fn status_reports_missing_count_from_the_snapshot() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (root, config) = temp_dirs("missing-status");
         apply_at(&root, &config, &["yt".to_string(), "gh".to_string()]).unwrap();
         run_sql(&web_data_path(&root), "DELETE FROM keywords WHERE keyword='!gh';").unwrap();
@@ -2082,6 +2104,7 @@ mod stage1_regression_tests {
 
     #[test]
     fn legacy_global_manifest_cannot_overwrite_or_delete_another_profiles_row() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("legacy-manifest");
         fs::write(
             config.join(MANAGED_FILE),
@@ -2111,6 +2134,7 @@ mod stage1_regression_tests {
 
     #[test]
     fn snapshots_missing_and_reset_are_isolated_by_profile() {
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("profile-snapshots");
         let main = selected("Default");
         let work = selected("Profile 1");
@@ -2142,6 +2166,7 @@ mod stage1_regression_tests {
     fn symlinked_profile_cannot_apply_through_an_outside_database() {
         use std::os::unix::fs::symlink;
 
+        let _chrome_closed = crate::chrome::ChromeClosedGuard::new();
         let (base, root, config) = fixture("symlink");
         let outside = base.join("outside");
         fs::create_dir_all(&outside).unwrap();
@@ -2308,6 +2333,32 @@ mod stage2_regression_tests {
             assert!(result.is_err(), "a mutation unexpectedly succeeded");
         }
         assert_eq!(fs::read(&db).unwrap(), before);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn running_chrome_returns_a_friendly_message_before_touching_web_data_or_backups() {
+        let (base, root, config) = fixture("running-message");
+        let _reset = OverrideReset;
+        crate::chrome::set_chrome_running_override(Some(Ok(true)));
+        let selected = selected();
+
+        let apply = apply_at_for(&root, &config, &selected, &["yt".to_string()]).unwrap_err();
+        let reset = reset_at_for(&root, &config, &selected).unwrap_err();
+        let status = status_at_for(&root, &config, &selected).unwrap_err();
+        let missing = missing_at_for(&root, &config, &selected).unwrap_err();
+        crate::chrome::set_chrome_running_override(None);
+
+        let expected = crate::chrome::CHROME_RUNNING_UPDATE_MESSAGE;
+        assert_eq!(apply, expected);
+        assert_eq!(reset, expected);
+        assert_eq!(status, expected);
+        assert_eq!(missing, expected);
+        assert!(!config.join("backups").exists(), "no backup may be created");
+        assert!(
+            !config.join("backups").exists(),
+            "no snapshot or backup may be attempted while Chrome is running"
+        );
         let _ = fs::remove_dir_all(base);
     }
 

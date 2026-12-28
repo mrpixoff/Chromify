@@ -325,6 +325,26 @@ pub(crate) fn set_chrome_running_override(value: Option<Result<bool, String>>) {
     CHROME_RUNNING_OVERRIDE.with(|slot| *slot.borrow_mut() = value);
 }
 
+/// Test-only RAII guard that tells the mutation guard that Chrome is closed.
+/// Restores the real process probe when the test finishes (or panics).
+#[cfg(test)]
+pub(crate) struct ChromeClosedGuard;
+
+#[cfg(test)]
+impl ChromeClosedGuard {
+    pub(crate) fn new() -> Self {
+        set_chrome_running_override(Some(Ok(false)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ChromeClosedGuard {
+    fn drop(&mut self) {
+        set_chrome_running_override(None);
+    }
+}
+
 /// Checks process state without converting an inspection failure into
 /// `false`. The mutation guard uses this checked form directly.
 pub(crate) fn try_is_running() -> Result<bool, String> {
@@ -367,16 +387,17 @@ pub(crate) fn ensure_chrome_closed() -> Result<(), String> {
     ensure_chrome_closed_with(try_is_running)
 }
 
+pub(crate) const CHROME_RUNNING_UPDATE_MESSAGE: &str =
+    "Close Google Chrome first (or click Restart) to update search engines.";
+
 pub(crate) fn ensure_chrome_closed_with<F>(is_running: F) -> Result<(), String>
 where
     F: FnOnce() -> Result<bool, String>,
 {
     match is_running() {
         Ok(false) => Ok(()),
-        Ok(true) => Err("Chrome is running. Quit it or use Restart, then try again.".to_string()),
-        Err(error) => Err(format!(
-            "Could not verify that Chrome is closed; refusing to modify Web Data: {error}"
-        )),
+        Ok(true) => Err(CHROME_RUNNING_UPDATE_MESSAGE.to_string()),
+        Err(_) => Err(CHROME_RUNNING_UPDATE_MESSAGE.to_string()),
     }
 }
 

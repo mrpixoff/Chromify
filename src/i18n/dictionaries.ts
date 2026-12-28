@@ -147,6 +147,7 @@ export const en = {
   "bangs.count": "{count} selected",
   "bangs.note": "Writes to Chrome's search engines while it is closed. A per-profile backup of “Web Data” is kept in ~/.config/chromify/backups/<profile>.",
   "bangs.running": "Chrome is running — quit or restart it before applying.",
+  "bangs.chromeRunning": "Close Google Chrome first (or click Restart) to update search engines.",
   "bangs.ready": "Type a keyword in the address bar, then Tab or Space.",
   "bangs.apply": "Apply to Chrome",
   "bangs.applying": "Applying…",
@@ -189,6 +190,7 @@ export const en = {
   "backup.available": "Backup found for profile “{name}”.",
   "backup.none": "No backups yet for this profile — they are created before the first change.",
   "backup.running": "Chrome is running — quit it before restoring from backup.",
+  "backup.chromeRunning": "Close Google Chrome first (or click Restart) to update search engines.",
 
   "reset.title": "Reset",
   "reset.row": "Reset everything to defaults",
@@ -413,6 +415,7 @@ export const ru: Record<TranslationKey, string> = {
   "bangs.count": "Выбрано: {count}",
   "bangs.note": "Записывает в поисковики Chrome при закрытом браузере. Резервная копия «Web Data» для каждого профиля хранится в ~/.config/chromify/backups/<профиль>.",
   "bangs.running": "Chrome запущен — закройте или перезапустите его перед применением.",
+  "bangs.chromeRunning": "Сначала закройте Google Chrome (или нажмите «Перезапустить»), чтобы обновить поисковики.",
   "bangs.ready": "Введите ключ в адресной строке, затем Tab или пробел.",
   "bangs.apply": "Применить в Chrome",
   "bangs.applying": "Применяем…",
@@ -455,6 +458,7 @@ export const ru: Record<TranslationKey, string> = {
   "backup.available": "Найден бэкап профиля «{name}».",
   "backup.none": "Для этого профиля бэкапов пока нет — они создаются перед первым изменением.",
   "backup.running": "Chrome запущен — закройте его перед восстановлением из бэкапа.",
+  "backup.chromeRunning": "Сначала закройте Google Chrome (или нажмите «Перезапустить»), чтобы обновить поисковики.",
 
   "reset.title": "Сброс",
   "reset.row": "Сбросить всё по умолчанию",
