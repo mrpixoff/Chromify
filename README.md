@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <code>v0.2.1</code> · macOS 12+ (Apple Silicon) · MIT · <a href="https://github.com/mrpixoff/Chromify/releases">Releases</a>
+  <code>v0.2.2</code> · macOS 12+ (Apple Silicon) · MIT · <a href="https://github.com/mrpixoff/Chromify/releases">Releases</a>
 </p>
 
 **A lightweight native macOS tweaker for Google Chrome to strip away AI clutter and make the browser behave the way you want.**
@@ -25,7 +25,14 @@ Chromify gathers the settings worth changing into one compact window: four Chrom
 ![Tauri 2 / Rust](https://img.shields.io/badge/Tauri%202-Rust-24C8DB?style=flat-square)
 ![MIT](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)
 
-### What is new in 0.2.1
+### What's new in v0.2.2
+
+- **Bang editing and renaming fixed.** The edit form stays stable while typing, validates the keyword, name and URL, shows clear localized errors and prevents duplicate keywords. Arrow keys (`←`, `→`) and `Home`/`End` now move the caret inside the bang keyword field, and the field itself is wider and easier to read.
+- **Transparent background flicker fixed.** Scrolling no longer repaints or flickers the translucent window background.
+- **No more ellipsis truncation.** Descriptions, subtitles and labels in both English and Russian now wrap onto new lines in full, with no `…` clipping.
+- **UI polish.** Improved scrolling through nested lists and other small visual fixes.
+
+### What was new in 0.2.1
 
 - **Strict Chrome profile isolation.** Bangs, permissions, cache cleanup, the background sync check, backups and restore now follow the selected profile consistently. Invalid, escaping or symlinked profile paths are rejected before any file is touched.
 - **Safe backups and restore with rollback.** Backups are validated before use, restores stage both files before committing, keep a safety copy of the current state, and roll back if `Web Data` cannot be replaced. Missing databases and corrupt files are reported explicitly.
@@ -143,13 +150,20 @@ MIT. See [LICENSE](LICENSE).
 </p>
 
 <p align="center">
-  <code>v0.2.1</code> · macOS 12+ (Apple Silicon) · MIT · <a href="https://github.com/mrpixoff/Chromify/releases">Релизы</a>
+  <code>v0.2.2</code> · macOS 12+ (Apple Silicon) · MIT · <a href="https://github.com/mrpixoff/Chromify/releases">Релизы</a>
 </p>
 
 **Лёгкий нативный твикер для Google Chrome на macOS, с помощью которого можно убрать лишний ИИ-слоп и настроить браузер под себя.**
 Chromify собирает полезные настройки в одном компактном окне: четыре режима ресурсов Chrome (включая подсказки планировщику ядер Apple Silicon и усыпление вкладок через 10 минут), политики приватности и батареи, управление фоновыми агентами Google, аудит разрешений сайтов, одноразовое чистое окно, выбор профиля, визуальный редактор `!бэнгов` с экспортом/импортом JSON, очистку кэша и свою иконку в Dock — и при этом не занимает память в фоне после закрытия.
 
-### Что нового в 0.2.1
+### Что нового в v0.2.2
+
+- **Исправлено редактирование и переименование !бэнгов.** Форма редактирования больше не сбрасывается при вводе, проверяет ключ, название и URL, показывает понятные локализованные ошибки и не даёт сохранить дубликат. Стрелки (`←`, `→`) и `Home`/`End` теперь перемещают курсор внутри поля ключа, а само поле стало шире и читаемее.
+- **Устранено мерцание прозрачного фона.** Прокрутка больше не перерисовывает и не «мигает» полупрозрачным фоном окна.
+- **Убраны обрезания текста троеточием.** Описания, подзаголовки и подписи в русской и английской версиях теперь переносятся на новые строки целиком, без обрезания `…`.
+- **Косметические правки UI.** Улучшена прокрутка вложенных списков и другие мелкие визуальные исправления.
+
+### Что было нового в 0.2.1
 
 - **Строгая изоляция профилей Chrome.** Бэнги, разрешения, очистка кэша, фоновая проверка, бэкапы и восстановление теперь последовательно работают с выбранным профилем. Некорректные, выходящие за пределы папки и симлинковые пути профиля отклоняются до любых изменений файлов.
 - **Безопасные бэкапы и восстановление с откатом.** Бэкапы проверяются до использования, восстановление сначала подготавливает оба файла, сохраняет страховочную копию текущего состояния и откатывает изменения, если `Web Data` не удалось заменить. Отсутствующая база и повреждённые файлы возвращают явную ошибку.
