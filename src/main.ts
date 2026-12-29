@@ -35,6 +35,7 @@ import {
   setPolicy,
   setResourceMode,
   setSyncAgent,
+  type BangState,
   type BangsStatus,
   type BackupStatus,
   type CacheStatus,
@@ -47,6 +48,7 @@ import {
   type ProfileInfo,
   type ResourceMode,
 } from "./lib/api.js";
+import { validateBangDraft } from "./lib/bang-edit.js";
 import {
   interpolate,
   languageFromTag,
@@ -58,6 +60,12 @@ import {
 
 type BusyAction = "restart" | "test" | null;
 type IconBusyAction = "preview" | "apply" | "restore" | null;
+interface BangEditDraft {
+  id: string;
+  keyword: string;
+  name: string;
+  url: string;
+}
 type ToastTone = "info" | "success" | "error";
 
 interface TweakMeta {
@@ -198,6 +206,9 @@ let backupStatus: BackupStatus | null = null;
 let backupBusy = false;
 let bangsError: string | null = null;
 let editingBangId: string | null = null;
+let bangEditDraft: BangEditDraft | null = null;
+let bangEditError: string | null = null;
+let bangEditFormEl: HTMLElement | null = null;
 let policyBusy: string | null = null;
 let cacheBusy = false;
 let bangsBusy = false;
@@ -242,6 +253,18 @@ function storeLanguage(next: Language): void {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** True for text-entry controls: their native keyboard navigation must never be intercepted. */
+function isTextEntryElement(element: Element | null): boolean {
+  if (!(element instanceof HTMLElement)) return false;
+  if (element.isContentEditable) return true;
+  if (element.tagName === "TEXTAREA") return true;
+  if (element.tagName !== "INPUT") return false;
+  const type = (element as HTMLInputElement).type;
+  return !["button", "checkbox", "file", "hidden", "image", "radio", "range", "reset", "submit"].includes(
+    type,
+  );
 }
 
 function isChromeRunningError(message: string): boolean {
@@ -316,6 +339,7 @@ function formatBytes(bytes: number): string {
 
 function template(): string {
   return `
+    <div class="app-scroll" id="app-scroll">
     <header class="titlebar" data-tauri-drag-region="deep">
       <div class="titlebar__identity">
         <img class="app-icon" src="/public/chromify-icon.png" alt="" draggable="false" />
@@ -737,6 +761,7 @@ function template(): string {
         </div>
       </section>
     </main>
+    </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite">
       <span class="toast__dot" aria-hidden="true"></span>
@@ -1072,136 +1097,264 @@ function renderCache(): void {
   if (resetLabel) resetLabel.textContent = resetBusy ? t("reset.resetting") : t("reset.action");
 }
 
+function validateBangDraftMessage(draft: BangEditDraft): string | null {
+  const issue = validateBangDraft(draft, bangs?.bangs ?? []);
+  if (!issue) return null;
+  if (issue.code === "shortInvalid") return t("bangs.shortInvalid");
+  if (issue.code === "nameInvalid") return t("bangs.nameInvalid");
+  if (issue.code === "urlInvalid") return t("bangs.urlInvalid");
+  return interpolate(t("bangs.editDuplicate"), { keyword: issue.keyword, name: issue.name });
+}
+
+function createBangEditForm(bang: BangState): HTMLElement {
+  const form = document.createElement("div");
+  form.className = "bang-edit-form";
+  form.id = "bang-edit-form";
+  form.dataset.bangId = bang.id;
+
+  const source: BangEditDraft =
+    bangEditDraft && bangEditDraft.id === bang.id
+      ? bangEditDraft
+      : { id: bang.id, keyword: bang.keyword, name: bang.name, url: bang.url };
+
+  const fields: {
+    field: keyof Pick<BangEditDraft, "keyword" | "name" | "url">;
+    value: string;
+    placeholder: TranslationKey;
+    aria: TranslationKey;
+    wide?: boolean;
+  }[] = [
+    {
+      field: "keyword",
+      value: source.keyword,
+      placeholder: "bangs.shortPlaceholder",
+      aria: "bangs.short",
+    },
+    { field: "name", value: source.name, placeholder: "bangs.name", aria: "bangs.name" },
+    {
+      field: "url",
+      value: source.url,
+      placeholder: "bangs.urlPlaceholder",
+      aria: "bangs.url",
+      wide: true,
+    },
+  ];
+  for (const item of fields) {
+    const input = document.createElement("input");
+    input.className = `text-input${item.wide ? " bang-edit-form__wide" : ""}`;
+    input.type = "text";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.value = item.value;
+    input.placeholder = t(item.placeholder);
+    input.setAttribute("aria-label", t(item.aria));
+    input.dataset.field = item.field;
+    form.append(input);
+  }
+
+  const error = document.createElement("div");
+  error.className = "bang-edit-form__error";
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  form.append(error);
+
+  const actions = document.createElement("div");
+  actions.className = "bang-edit-form__actions";
+  const cancel = document.createElement("button");
+  cancel.className = "button";
+  cancel.type = "button";
+  cancel.dataset.bangCancel = bang.id;
+  cancel.textContent = t("bangs.cancel");
+  const save = document.createElement("button");
+  save.className = "button button--primary";
+  save.type = "button";
+  save.dataset.bangSave = bang.id;
+  save.textContent = t("bangs.save");
+  actions.append(cancel, save);
+  form.append(actions);
+  return form;
+}
+
+// Sync labels, disabled states and inline validation without touching the input nodes
+// themselves, so the caret and focus survive background refreshes.
+function syncBangEditForm(): void {
+  const form = bangEditFormEl;
+  if (!form) return;
+  const draft = bangEditDraft;
+  for (const input of form.querySelectorAll<HTMLInputElement>("input[data-field]")) {
+    input.disabled = bangsBusy;
+    const field = input.dataset.field;
+    if (field === "keyword") {
+      input.placeholder = t("bangs.shortPlaceholder");
+      input.setAttribute("aria-label", t("bangs.short"));
+    } else if (field === "name") {
+      input.placeholder = t("bangs.name");
+      input.setAttribute("aria-label", t("bangs.name"));
+    } else if (field === "url") {
+      input.placeholder = t("bangs.urlPlaceholder");
+      input.setAttribute("aria-label", t("bangs.url"));
+    }
+  }
+  const cancel = form.querySelector<HTMLButtonElement>("button[data-bang-cancel]");
+  if (cancel) {
+    cancel.textContent = t("bangs.cancel");
+    cancel.disabled = bangsBusy;
+  }
+  const save = form.querySelector<HTMLButtonElement>("button[data-bang-save]");
+  const validation = draft ? validateBangDraftMessage(draft) : t("bangs.shortInvalid");
+  if (save) {
+    save.textContent = t("bangs.save");
+    save.disabled = bangsBusy || validation !== null;
+  }
+  const error = form.querySelector<HTMLElement>(".bang-edit-form__error");
+  const message = bangEditError ?? validation;
+  if (error) {
+    error.hidden = !message;
+    error.textContent = message ?? "";
+  }
+  form.classList.toggle("has-error", message !== null);
+}
+
+function beginBangEdit(id: string): void {
+  if (editingBangId === id) return;
+  endBangEdit();
+  const bang = bangs?.bangs.find((item) => item.id === id);
+  if (!bang) return;
+  editingBangId = id;
+  bangEditDraft = { id: bang.id, keyword: bang.keyword, name: bang.name, url: bang.url };
+  bangEditError = null;
+  renderBangs();
+  const input = bangEditFormEl?.querySelector<HTMLInputElement>('input[data-field="keyword"]');
+  if (input && !input.disabled) {
+    input.focus();
+    input.select();
+  }
+}
+
+function endBangEdit(): void {
+  editingBangId = null;
+  bangEditDraft = null;
+  bangEditError = null;
+  bangEditFormEl = null;
+}
+
 function renderBangs(): void {
   const list = document.querySelector<HTMLElement>("#bangs-list");
   const count = document.querySelector<HTMLElement>("#bangs-count");
   if (!list) return;
 
-  list.textContent = "";
+  if (editingBangId && bangs && !bangs.bangs.some((bang) => bang.id === editingBangId)) {
+    endBangEdit();
+  }
   const query = bangFilter.trim().toLowerCase();
   const all = bangs?.bangs ?? [];
   const visible = all.filter(
     (bang) =>
-      !query || bang.name.toLowerCase().includes(query) || bang.keyword.toLowerCase().includes(query),
+      bang.id === editingBangId ||
+      !query ||
+      bang.name.toLowerCase().includes(query) ||
+      bang.keyword.toLowerCase().includes(query),
   );
 
+  // The edit form is never removed or moved while it is showing: only the rows
+  // around it are rebuilt, so typing keeps focus, caret position and characters.
+  const activeForm =
+    bangEditFormEl && bangEditFormEl.dataset.bangId === editingBangId ? bangEditFormEl : null;
+  const editingBang = editingBangId ? all.find((bang) => bang.id === editingBangId) : undefined;
+  const form = activeForm ?? (editingBang ? createBangEditForm(editingBang) : null);
+  if (form) bangEditFormEl = form;
+  const attachedForm = form && list.contains(form) ? form : null;
+
+  const before = document.createDocumentFragment();
+  const after = document.createDocumentFragment();
+  let placed = !form;
+
+  const appendRow = (bang: BangState): void => {
+    const row = document.createElement("div");
+    row.className = "bang-row";
+
+    const toggle = document.createElement("label");
+    toggle.className = "bang-toggle";
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.className = "bang-check";
+    check.checked = selectedBangs.has(bang.id);
+    check.disabled = bangsBusy;
+    check.dataset.bangId = bang.id;
+    const key = document.createElement("code");
+    key.className = "bang-key";
+    key.textContent = bang.keyword;
+    const name = document.createElement("span");
+    name.className = "bang-name";
+    name.textContent = bang.name;
+    toggle.append(check, key, name);
+    if (!bang.builtin) {
+      const tag = document.createElement("span");
+      tag.className = "bang-tag";
+      tag.textContent = "+";
+      toggle.append(tag);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "bang-actions";
+    const edit = document.createElement("button");
+    edit.className = "bang-action";
+    edit.type = "button";
+    edit.dataset.bangEdit = bang.id;
+    edit.textContent = t("bangs.edit");
+    edit.disabled = bangsBusy;
+    actions.append(edit);
+    if (!bang.builtin) {
+      const remove = document.createElement("button");
+      remove.className = "bang-action bang-action--danger";
+      remove.type = "button";
+      remove.dataset.bangDelete = bang.id;
+      remove.textContent = t("bangs.delete");
+      remove.disabled = bangsBusy;
+      actions.append(remove);
+    }
+
+    row.append(toggle, actions);
+    (placed ? after : before).append(row);
+  };
+
+  const appendEmpty = (text: string): void => {
+    const empty = document.createElement("p");
+    empty.className = "bang-empty";
+    empty.textContent = text;
+    (placed ? after : before).append(empty);
+  };
+
   if (bangsError) {
-    const empty = document.createElement("p");
-    empty.className = "bang-empty";
-    empty.textContent = isChromeRunningError(bangsError)
-      ? t("bangs.chromeRunning")
-      : t("bangs.unavailable");
-    list.append(empty);
-  } else if (visible.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "bang-empty";
-    empty.textContent = t("bangs.empty");
-    list.append(empty);
+    appendEmpty(
+      isChromeRunningError(bangsError) ? t("bangs.chromeRunning") : t("bangs.unavailable"),
+    );
+  }
+  if (!bangsError && visible.length === 0) {
+    appendEmpty(t("bangs.empty"));
   } else {
     for (const bang of visible) {
-      if (editingBangId === bang.id) {
-        const form = document.createElement("div");
-        form.className = "bang-edit-form";
-        form.id = "bang-edit-form";
-
-        const fields: { field: string; value: string; placeholder: TranslationKey; aria: TranslationKey; wide?: boolean }[] = [
-          {
-            field: "short",
-            value: bang.keyword,
-            placeholder: "bangs.shortPlaceholder",
-            aria: "bangs.short",
-          },
-          { field: "name", value: bang.name, placeholder: "bangs.name", aria: "bangs.name" },
-          {
-            field: "url",
-            value: bang.url,
-            placeholder: "bangs.urlPlaceholder",
-            aria: "bangs.url",
-            wide: true,
-          },
-        ];
-        for (const item of fields) {
-          const input = document.createElement("input");
-          input.className = `text-input${item.wide ? " bang-edit-form__wide" : ""}`;
-          input.type = "text";
-          input.autocomplete = "off";
-          input.spellcheck = false;
-          input.value = item.value;
-          input.placeholder = t(item.placeholder);
-          input.setAttribute("aria-label", t(item.aria));
-          input.dataset.field = item.field;
-          input.disabled = bangsBusy;
-          form.append(input);
-        }
-
-        const actions = document.createElement("div");
-        actions.className = "bang-edit-form__actions";
-        const cancel = document.createElement("button");
-        cancel.className = "button";
-        cancel.type = "button";
-        cancel.dataset.bangCancel = bang.id;
-        cancel.textContent = t("bangs.cancel");
-        cancel.disabled = bangsBusy;
-        const save = document.createElement("button");
-        save.className = "button button--primary";
-        save.type = "button";
-        save.dataset.bangSave = bang.id;
-        save.textContent = t("bangs.save");
-        save.disabled = bangsBusy;
-        actions.append(cancel, save);
-        form.append(actions);
-        list.append(form);
+      if (bang.id === editingBangId && form) {
+        placed = true;
         continue;
       }
-
-      const row = document.createElement("div");
-      row.className = "bang-row";
-
-      const toggle = document.createElement("label");
-      toggle.className = "bang-toggle";
-      const check = document.createElement("input");
-      check.type = "checkbox";
-      check.className = "bang-check";
-      check.checked = selectedBangs.has(bang.id);
-      check.disabled = bangsBusy;
-      check.dataset.bangId = bang.id;
-      const key = document.createElement("code");
-      key.className = "bang-key";
-      key.textContent = bang.keyword;
-      const name = document.createElement("span");
-      name.className = "bang-name";
-      name.textContent = bang.name;
-      toggle.append(check, key, name);
-      if (!bang.builtin) {
-        const tag = document.createElement("span");
-        tag.className = "bang-tag";
-        tag.textContent = "+";
-        toggle.append(tag);
-      }
-
-      const actions = document.createElement("div");
-      actions.className = "bang-actions";
-      const edit = document.createElement("button");
-      edit.className = "bang-action";
-      edit.type = "button";
-      edit.dataset.bangEdit = bang.id;
-      edit.textContent = t("bangs.edit");
-      edit.disabled = bangsBusy;
-      actions.append(edit);
-      if (!bang.builtin) {
-        const remove = document.createElement("button");
-        remove.className = "bang-action bang-action--danger";
-        remove.type = "button";
-        remove.dataset.bangDelete = bang.id;
-        remove.textContent = t("bangs.delete");
-        remove.disabled = bangsBusy;
-        actions.append(remove);
-      }
-
-      row.append(toggle, actions);
-      list.append(row);
+      appendRow(bang);
     }
   }
+
+  if (attachedForm) {
+    // Remove only stale siblings; the attached form node itself stays in place.
+    for (const child of [...list.children]) {
+      if (child !== attachedForm) child.remove();
+    }
+    list.insertBefore(before, attachedForm);
+    list.append(after);
+  } else if (form) {
+    list.replaceChildren(before, form, after);
+  } else {
+    list.replaceChildren(before, after);
+  }
+  if (form) syncBangEditForm();
 
   if (count) {
     count.textContent = bangsError
@@ -1743,25 +1896,50 @@ async function handleImportBangs(file: File): Promise<void> {
   }
 }
 
-async function handleSaveBang(id: string): Promise<void> {
-  if (bangsBusy) return;
-  const form = document.querySelector<HTMLElement>("#bang-edit-form");
-  const short = form?.querySelector<HTMLInputElement>('[data-field="short"]');
+function readBangEditDraft(id: string, form: HTMLElement | null): BangEditDraft | null {
+  const short = form?.querySelector<HTMLInputElement>('[data-field="keyword"]');
   const name = form?.querySelector<HTMLInputElement>('[data-field="name"]');
   const url = form?.querySelector<HTMLInputElement>('[data-field="url"]');
-  if (!short || !name || !url) return;
+  if (!short || !name || !url) return bangEditDraft;
+  return { id, keyword: short.value, name: name.value, url: url.value };
+}
+
+async function handleSaveBang(id: string): Promise<void> {
+  if (bangsBusy || editingBangId !== id) return;
+  const draft = readBangEditDraft(id, bangEditFormEl) ?? bangEditDraft;
+  if (!draft) return;
+  bangEditDraft = draft;
+
+  const validation = validateBangDraftMessage(draft);
+  if (validation) {
+    bangEditError = null;
+    syncBangEditForm();
+    return;
+  }
 
   bangsBusy = true;
+  bangEditError = null;
   renderBangs();
+  let failed = false;
   try {
-    bangs = await editBang(id, short.value, name.value, url.value, profileDir());
-    editingBangId = null;
+    bangs = await editBang(id, draft.keyword, draft.name, draft.url, profileDir());
+    endBangEdit();
     showToast(t("bangs.edited"), "success");
   } catch (error) {
+    failed = true;
+    if (editingBangId === id) {
+      const message = errorMessage(error);
+      bangEditError = isChromeRunningError(message)
+        ? t("bangs.chromeRunning")
+        : interpolate(t("bangs.editError"), { error: message });
+    }
     showBangsError(error, "bangs.editError");
   } finally {
     bangsBusy = false;
     renderBangs();
+    if (failed && editingBangId === id) {
+      bangEditFormEl?.querySelector<HTMLInputElement>('input[data-field="keyword"]')?.focus();
+    }
   }
 }
 
@@ -1785,6 +1963,7 @@ async function handleDeleteBang(id: string): Promise<void> {
 async function selectProfile(dir: string): Promise<void> {
   if (!dir || dir === selectedProfileDir || profileBusy) return;
   selectedProfileDir = dir;
+  endBangEdit();
   profileBusy = true;
   renderProfiles();
   try {
@@ -2137,15 +2316,74 @@ function bindEvents(): void {
     const cancelId = target.dataset.bangCancel;
     const deleteId = target.dataset.bangDelete;
     if (editId) {
-      editingBangId = editId;
-      renderBangs();
+      beginBangEdit(editId);
     } else if (saveId) {
       void handleSaveBang(saveId);
     } else if (cancelId) {
-      editingBangId = null;
+      endBangEdit();
       renderBangs();
+      document
+        .querySelector<HTMLButtonElement>(`#bangs-list button[data-bang-edit="${CSS.escape(cancelId)}"]`)
+        ?.focus();
     } else if (deleteId) {
       void handleDeleteBang(deleteId);
+    }
+  });
+  document.querySelector<HTMLElement>("#bangs-list")?.addEventListener("input", (event) => {
+    const form = bangEditFormEl;
+    const target = event.target as HTMLInputElement | null;
+    if (!form || !target || !form.contains(target)) return;
+    const field = target.dataset.field;
+    if (field !== "keyword" && field !== "name" && field !== "url") return;
+    if (!bangEditDraft) return;
+    bangEditDraft = { ...bangEditDraft, [field]: target.value };
+    bangEditError = null;
+    syncBangEditForm();
+  });
+  document.querySelector<HTMLElement>("#bangs-list")?.addEventListener("keydown", (event) => {
+    const form = bangEditFormEl;
+    const target = event.target as HTMLElement | null;
+    if (!form || !target || !form.contains(target)) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    // Caret navigation belongs to the text field: never intercept arrows (or any
+    // other shortcut) while the user is editing text.
+    if (isTextEntryElement(target) || isTextEntryElement(document.activeElement)) {
+      const input =
+        target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement
+          ? target
+          : document.activeElement instanceof HTMLInputElement ||
+              document.activeElement instanceof HTMLTextAreaElement
+            ? document.activeElement
+            : null;
+      // macOS WebKit scrolls the page on plain Home/End instead of moving the caret
+      // inside a text field, so move the caret explicitly and keep the viewport still.
+      if (input && (event.key === "Home" || event.key === "End") && !event.metaKey && !event.altKey && !event.ctrlKey) {
+        event.preventDefault();
+        const end = event.key === "End";
+        const length = input.value.length;
+        if (event.shiftKey) {
+          const anchor = input.selectionDirection === "backward" ? input.selectionEnd : input.selectionStart;
+          if (end) input.setSelectionRange(anchor, length, "forward");
+          else input.setSelectionRange(anchor, 0, "backward");
+        } else {
+          const position = end ? length : 0;
+          input.setSelectionRange(position, position);
+        }
+        return;
+      }
+      if (event.key !== "Enter" && event.key !== "Escape") return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (editingBangId) void handleSaveBang(editingBangId);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      const id = editingBangId;
+      endBangEdit();
+      renderBangs();
+      if (id) {
+        document.querySelector<HTMLButtonElement>(`button[data-bang-edit="${CSS.escape(id)}"]`)?.focus();
+      }
     }
   });
 
@@ -2194,7 +2432,7 @@ function bindEvents(): void {
     if (document.visibilityState === "visible") {
       void refreshChrome();
       void loadCache();
-      void loadBangs();
+      if (editingBangId === null) void loadBangs();
       void loadPermissions();
       void loadBackup();
     }
@@ -2228,7 +2466,9 @@ async function boot(): Promise<void> {
     if (document.visibilityState === "visible") {
       void refreshChrome();
       void loadCache();
-      void loadBangs();
+      // Never replace the bang snapshot under an open editor: a refresh while
+      // Chrome is running would wipe the list and the draft with it.
+      if (editingBangId === null) void loadBangs();
     }
   }, POLL_INTERVAL_MS);
 
